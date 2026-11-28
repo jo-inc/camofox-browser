@@ -163,6 +163,34 @@ function createTestApp() {
     `);
   });
 
+  // A form whose POST answers slower than a click's timeout: counts each
+  // submit per id, so a test can see whether the click submitted twice.
+  const slowSubmits = new Map();
+  app.get('/slow-form', (req, res) => {
+    const id = String(req.query.id || '');
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Slow Form</title></head>
+      <body>
+        <form method="post" action="/slow-submit?id=${encodeURIComponent(id)}">
+          <button type="submit" id="slowSubmit">Submit</button>
+        </form>
+      </body></html>
+    `);
+  });
+
+  app.post('/slow-submit', (req, res) => {
+    const id = String(req.query.id || '');
+    slowSubmits.set(id, (slowSubmits.get(id) || 0) + 1);
+    setTimeout(() => {
+      res.send('<!DOCTYPE html><html><head><title>Slow Submitted</title></head><body><h1>Slow Submitted</h1></body></html>');
+    }, 5000);
+  });
+
+  app.get('/slow-submit-count', (req, res) => {
+    res.json({ count: slowSubmits.get(String(req.query.id || '')) || 0 });
+  });
+
   app.get('/structure', (req, res) => {
     res.send(`
       <!DOCTYPE html>
