@@ -45,6 +45,7 @@
     "mcp/package.json",
     "mcp/lib/config.mjs",
     "mcp/lib/cookies.mjs",
+    "mcp/lib/plugin-tools.mjs",
     "mcp/lib/tool-contracts.mjs",
     "plugins/persistence/index.js",
     "plugins/vnc/index.js",
