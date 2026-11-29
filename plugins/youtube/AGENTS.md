@@ -6,6 +6,8 @@ Extracts video transcripts via yt-dlp (preferred) with Playwright browser fallba
 
 `POST /youtube/transcript` — unauthenticated by default (set `"auth": true` in plugin config to require auth).
 
+Also exposed to agents as the MCP tool `camofox_youtube_transcript` (declared in `index.js` via `ctx.plugin.registerTool`).
+
 ## Key Files
 
 - `index.js` — route handler + browser fallback logic

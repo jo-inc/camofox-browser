@@ -93,6 +93,8 @@ openclaw plugins install @askjo/camofox-browser
 
 **Scripting & state:** `camofox_evaluate` | `camofox_init_script` | `camofox_import_cookies` | `camofox_export_storage_state` | `camofox_import_local_storage`
 
+Enabled plugins can add tools of their own, named `camofox_<plugin>_<name>`. The YouTube plugin adds `camofox_youtube_transcript`; the live list is served at `GET /plugins/tools`.
+
 ### Standalone
 
 Run from npm:

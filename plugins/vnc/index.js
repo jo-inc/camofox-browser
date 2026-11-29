@@ -49,6 +49,15 @@ import { resolveVncConfig, startWatcher } from './vnc-launcher.js';
 import { requireAuth } from '../../lib/auth.js';
 import { removeXvfbDisplayFiles } from '../../lib/tmp-cleanup.js';
 
+const OPERATOR_ONLY = 'operator tooling for interactive login, not an agent action';
+
+/** Routes this plugin mounts that are deliberately not exposed as MCP tools. */
+export const HTTP_ONLY_ROUTES = [
+  { method: 'GET', path: '/vnc/status', reason: OPERATOR_ONLY },
+  { method: 'GET', path: '/sessions/:userId/storage_state', reason: OPERATOR_ONLY },
+  { method: 'POST', path: '/sessions/:userId/front', reason: OPERATOR_ONLY },
+];
+
 export async function register(app, ctx, pluginConfig = {}) {
   const { events, config, log, sessions, VirtualDisplay, safeError } = ctx;
   const settings = ctx.plugin?.settings || pluginConfig;
