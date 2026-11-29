@@ -33,6 +33,8 @@ const plugin = JSON.parse(readFileSync(join(__dirname, '../../openclaw.plugin.js
 const INFRA_HTTP_ONLY = new Set([
   'GET /',
   'GET /health',
+  // Describes plugin tools for MCP hosts; not itself a browser action.
+  'GET /plugins/tools',
   'GET /metrics',
   'POST /start',
   'POST /stop',

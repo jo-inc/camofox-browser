@@ -12,7 +12,8 @@ import { loadConfig } from './lib/config.js';
 import { contextIdentityOptions, launchLocale } from './lib/browser-identity.js';
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
 import { createFlyHelpers } from './lib/fly.js';
-import { createPluginEvents, loadPlugins, typeEventPayload } from './lib/plugins.js';
+import { createPluginEvents, loadPlugins, typeEventPayload, createToolRegistry, pluginToolsHandler } from './lib/plugins.js';
+import { TOOL_NAMES } from './lib/mcp-tool-contracts.mjs';
 import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { createStorageStateExportHandler } from './lib/storage-state.js';
 import { MIN_USABLE_POPUP, POPUP_RESIZE_TARGET, shouldResizePopup } from './lib/popup-sizing.js';
@@ -8812,7 +8813,55 @@ const pluginCtx = {
   /** The upstream VirtualDisplay class -- plugins can subclass it. */
   VirtualDisplay,
 };
-const loadedPlugins = await loadPlugins(app, pluginCtx);
+const toolRegistry = createToolRegistry({ reservedNames: new Set(TOOL_NAMES) });
+const loadedPlugins = await loadPlugins(app, pluginCtx, { toolRegistry });
+
+/**
+ * @openapi
+ * /plugins/tools:
+ *   get:
+ *     tags: [System]
+ *     summary: List MCP tools declared by loaded plugins
+ *     description: Tool definitions that loaded plugins registered for their own routes, so MCP hosts can expose them.
+ *     responses:
+ *       200:
+ *         description: Plugin tool definitions.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 tools:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       plugin:
+ *                         type: string
+ *                       name:
+ *                         type: string
+ *                       description:
+ *                         type: string
+ *                       inputSchema:
+ *                         type: object
+ *                       request:
+ *                         type: object
+ *                         properties:
+ *                           method:
+ *                             type: string
+ *                           path:
+ *                             type: string
+ *                           argsIn:
+ *                             type: string
+ *                           userId:
+ *                             type: string
+ *                           sessionKey:
+ *                             type: string
+ */
+// No route-level auth: under NODE_ENV=production with no keys, requireAuth would
+// refuse even loopback callers and plugin tools would never show. The global
+// accessKeyMiddleware still gates this route when CAMOFOX_ACCESS_KEY is set.
+app.get('/plugins/tools', pluginToolsHandler(toolRegistry));
 
 // --- OpenAPI docs (after all routes are registered) ---
 mountDocs(app);

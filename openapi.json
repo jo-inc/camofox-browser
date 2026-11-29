@@ -4060,6 +4060,69 @@
           }
         }
       }
+    },
+    "/plugins/tools": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "List MCP tools declared by loaded plugins",
+        "description": "Tool definitions that loaded plugins registered for their own routes, so MCP hosts can expose them.",
+        "responses": {
+          "200": {
+            "description": "Plugin tool definitions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tools": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "plugin": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "description": {
+                            "type": "string"
+                          },
+                          "inputSchema": {
+                            "type": "object"
+                          },
+                          "request": {
+                            "type": "object",
+                            "properties": {
+                              "method": {
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "argsIn": {
+                                "type": "string"
+                              },
+                              "userId": {
+                                "type": "string"
+                              },
+                              "sessionKey": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
