@@ -29,6 +29,11 @@ import {
   runTool,
   adaptResponse,
 } from "./lib/tool-contracts.mjs";
+import {
+  createPluginToolSource,
+  pluginToolListEntries,
+  runPluginTool,
+} from "./lib/plugin-tools.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -73,41 +78,87 @@ try {
 
 const server = new Server(
   { name: "camofox-browser", version: VERSION },
-  { capabilities: { tools: {} } }
+  { capabilities: { tools: { listChanged: true } } }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOL_DEFS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    inputSchema: t.inputSchema,
-  })),
-}));
+// Tools declared by plugins loaded in the REST server, fetched from
+// GET /plugins/tools. If the fetch fails, only the built-in tools are listed
+// and the source retries in the background.
+// list_changed is only sent once the client has initialized; before that,
+// its first tools/list picks up whatever the source has cached.
+let clientInitialized = false;
+let listChangedPending = false;
+function sendToolListChanged() {
+  if (!clientInitialized) {
+    listChangedPending = true;
+    return;
+  }
+  listChangedPending = false;
+  Promise.resolve()
+    .then(() => server.sendToolListChanged())
+    .catch(() => {});
+}
+const pluginTools = createPluginToolSource({
+  baseUrl: BASE_URL,
+  config: CONFIG,
+  onChange: sendToolListChanged,
+});
+
+// Warm the plugin tool cache once the client is ready. If the REST server is
+// not up yet, the source retries in the background and sends list_changed
+// when the plugin tools appear.
+server.oninitialized = () => {
+  clientInitialized = true;
+  if (listChangedPending) sendToolListChanged();
+  void pluginTools.refresh();
+};
+
+const CALL_CTX = { userId: USER_ID, sessionKey: SESSION_KEY };
+
+function errorResult(text) {
+  return { isError: true, content: [{ type: "text", text }] };
+}
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  await pluginTools.refresh();
+  return {
+    tools: [
+      ...TOOL_DEFS.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      })),
+      ...pluginToolListEntries(pluginTools.tools()),
+    ],
+  };
+});
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: args } = req.params;
-  const def = TOOL_DEFS.find((t) => t.name === name);
-  if (!def) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `Unknown tool: ${name}` }],
-    };
+
+  if (TOOL_DEFS.some((t) => t.name === name)) {
+    try {
+      const { spec, payload } = await runTool(name, args || {}, CALL_CTX, BASE_URL, CONFIG);
+      return { content: adaptResponse(spec, payload) };
+    } catch (err) {
+      return errorResult(`camofox error: ${err.message}`);
+    }
   }
+
+  let def = pluginTools.get(name);
+  if (!def) {
+    await pluginTools.refresh();
+    def = pluginTools.get(name);
+  }
+  if (!def) return errorResult(`Unknown tool: ${name}`);
+
   try {
-    const { spec, payload } = await runTool(
-      name,
-      args || {},
-      { userId: USER_ID, sessionKey: SESSION_KEY },
-      BASE_URL,
-      CONFIG
-    );
-    const content = adaptResponse(spec, payload);
-    return { content };
+    const { spec, payload } = await runPluginTool(def, args || {}, CALL_CTX, BASE_URL, CONFIG);
+    return { content: adaptResponse(spec, payload) };
   } catch (err) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `camofox error: ${err.message}` }],
-    };
+    // The plugin may have been unloaded since the last listing.
+    if (String(err.message).startsWith("404:")) void pluginTools.refresh();
+    return errorResult(`camofox error: ${err.message}`);
   }
 });
 
