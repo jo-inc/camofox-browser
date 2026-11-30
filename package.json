@@ -45,6 +45,7 @@
     "mcp/package.json",
     "mcp/lib/config.mjs",
     "mcp/lib/cookies.mjs",
+    "mcp/lib/plugin-tools.mjs",
     "mcp/lib/tool-contracts.mjs",
     "plugins/persistence/index.js",
     "plugins/vnc/index.js",
@@ -178,6 +179,10 @@
       {
         "name": "camofox_wait",
         "description": "Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog"
+      },
+      {
+        "name": "camofox_events_wait",
+        "description": "Wait for events published for this profile by a plugin. Returns immediately if events newer than `after` exist, otherwise waits up to timeoutMs (default 25000, max 50000; keep it below the tool call timeout of your MCP client). Pass the returned `cursor` back as `after` on the next call. `missed: true` means some events were dropped before you read them."
       },
       {
         "name": "camofox_extract",

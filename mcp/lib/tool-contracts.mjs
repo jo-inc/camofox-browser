@@ -1,7 +1,7 @@
 /**
  * Canonical tool contracts for the camofox-browser REST API.
  *
- * Single source of truth shared by two hosts that expose the same 31 tools:
+ * Single source of truth shared by two hosts that expose the same 32 tools:
  *   - mcp/server.mjs   (stdio MCP server for Claude Code, Codex, agy, Cursor, opencode)
  *   - plugin.ts        (OpenClaw plugin)
  *
@@ -18,6 +18,7 @@
  *     `Authorization: Bearer <apiKey>` (or loopback + non-production).
  *
  * Each buildRequest() result declares `auth: 'accessKey' | 'apiKey' | 'none'`
+ * (plugin tool requests use `'plugin'`: the access key, else the API key)
  * and `responseKind: 'json' | 'snapshot' | 'image'` so the host's fetch layer
  * and response adapter stay declarative.
  */
@@ -35,7 +36,7 @@ import { readCookieFile } from './cookies.mjs';
  * @typedef {Object} RequestSpec
  * @property {string} method - HTTP method.
  * @property {string} path - Path (already includes query string when needed).
- * @property {'accessKey'|'apiKey'|'none'} auth
+ * @property {'accessKey'|'apiKey'|'plugin'|'none'} auth
  * @property {'json'|'snapshot'|'image'} responseKind
  * @property {object} [body] - JSON body.
  * @property {object} [meta] - Extra metadata for response shaping.
@@ -46,6 +47,9 @@ import { readCookieFile } from './cookies.mjs';
  * @property {string} userId - Session owner (scopes cookie/storage partition).
  * @property {string} [sessionKey] - Tab partition within a user.
  */
+
+// camofox_events_wait stays under a default 60 s MCP client tool timeout.
+const EVENTS_WAIT_MAX_TIMEOUT_MS = 50000;
 
 const SEARCH_MACROS = [
   '@google_search',
@@ -64,7 +68,7 @@ const SEARCH_MACROS = [
 ];
 
 /**
- * The 31 tools, identical schema for both hosts. Edit here and both update.
+ * The 32 tools, identical schema for both hosts. Edit here and both update.
  * @type {ToolDef[]}
  */
 export const TOOL_DEFS = [
@@ -482,6 +486,27 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'camofox_events_wait',
+    description:
+      'Wait for events published for this profile by a plugin. Returns immediately if events newer than `after` exist, otherwise waits up to timeoutMs (default 25000, max 50000; keep it below the tool call timeout of your MCP client). Pass the returned `cursor` back as `after` on the next call. `missed: true` means some events were dropped before you read them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        after: { type: 'integer', minimum: 0, description: 'Cursor from the previous call; only events newer than this are returned' },
+        timeoutMs: { type: 'integer', minimum: 0, maximum: EVENTS_WAIT_MAX_TIMEOUT_MS, description: 'Maximum milliseconds to wait for new events (0-50000, default 25000). Keep it below your MCP client\'s tool call timeout.' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum events to return (1-500, default 100)' },
+        source: { type: 'string', maxLength: 100, description: 'Only return events from this source (for example a plugin name)' },
+        types: {
+          type: 'array',
+          maxItems: 20,
+          items: { type: 'string', maxLength: 100, pattern: '^[a-z0-9][a-z0-9._-]*$' },
+          description: 'Only return events of these types (at most 20)',
+        },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'camofox_extract',
     description:
       'Extract structured data from a Camoufox page using a JSON Schema describing the fields to pull out. Returns data matching the schema.',
@@ -755,6 +780,19 @@ export function buildRequest(name, args, ctx) {
       return { method: 'POST', path: `/tabs/${args.tabId}/viewport`, auth: 'accessKey', responseKind: 'json', body: { userId, width: args.width, height: args.height } };
     case 'camofox_wait':
       return { method: 'POST', path: `/tabs/${args.tabId}/wait`, auth: 'accessKey', responseKind: 'json', body: { ...without(args), userId } };
+    case 'camofox_events_wait': {
+      const params = new URLSearchParams({ userId });
+      for (const key of ['after', 'timeoutMs', 'limit', 'source']) {
+        if (args[key] != null && args[key] !== '') params.set(key, String(args[key]));
+      }
+      // Clients do not all enforce the schema maximum; the route allows up to
+      // 60000, which would outlast a default 60 s tool call timeout.
+      if (typeof args.timeoutMs === 'number' && args.timeoutMs > EVENTS_WAIT_MAX_TIMEOUT_MS) {
+        params.set('timeoutMs', String(EVENTS_WAIT_MAX_TIMEOUT_MS));
+      }
+      if (Array.isArray(args.types) && args.types.length > 0) params.set('types', args.types.join(','));
+      return { method: 'GET', path: `/events?${params}`, auth: 'accessKey', responseKind: 'json' };
+    }
     case 'camofox_extract':
       return { method: 'POST', path: `/tabs/${args.tabId}/extract`, auth: 'accessKey', responseKind: 'json', body: { userId, schema: args.schema } };
     case 'camofox_links': {
@@ -829,6 +867,13 @@ export function authHeaders(spec, config) {
     if (!config.accessKey) return {}; // server not gated — no header needed
     return { Authorization: `Bearer ${config.accessKey}` };
   }
+  if (spec.auth === 'plugin') {
+    // Plugin routes use ctx.auth() (requireAuth), which accepts either key.
+    // GET /plugins/tools has no route-level auth; the global gate wants the
+    // access key, which is sent first when the host has one.
+    const key = config.accessKey || config.apiKey;
+    return key ? { Authorization: `Bearer ${key}` } : {};
+  }
   if (spec.auth === 'apiKey') {
     // apiKey presence is enforced by buildCookieRequest(); here we only attach it.
     return { Authorization: `Bearer ${config.apiKey}` };
@@ -888,13 +933,7 @@ export async function fetchSpec(baseUrl, spec, config) {
  * @returns {Promise<{spec: RequestSpec, payload: unknown}>}
  */
 export async function runTool(name, args, ctx, baseUrl, config) {
-  const { userId, sessionKey, ...rest } = args;
-  // A profile is a signed-in identity, so a host reaches only the ones its operator listed.
-  if (userId && userId !== ctx.userId && !(config.allowedUserIds || []).includes(userId)) {
-    throw new Error(`userId "${userId}" is not in CAMOFOX_MCP_USER_IDS`);
-  }
-  ctx = { userId: userId || ctx.userId, sessionKey: sessionKey || ctx.sessionKey };
-  args = rest;
+  ({ args, ctx } = resolveCallContext(args, ctx, config));
   if (name === 'camofox_evaluate' && args.timeoutMs > 30000) return runEvaluateJob(args, ctx, baseUrl, config);
   const spec =
     name === 'camofox_import_cookies'
@@ -902,6 +941,27 @@ export async function runTool(name, args, ctx, baseUrl, config) {
       : buildRequest(name, args, ctx);
   const payload = await fetchSpec(baseUrl, spec, config);
   return { spec, payload };
+}
+
+/**
+ * Apply the per-call userId/sessionKey overrides: check the userId allowlist and
+ * strip both from the tool arguments.
+ *
+ * @param {Record<string, unknown>} args
+ * @param {CallContext} ctx
+ * @param {{allowedUserIds?: string[]}} config
+ * @returns {{args: Record<string, unknown>, ctx: CallContext}}
+ */
+export function resolveCallContext(args, ctx, config) {
+  const { userId, sessionKey, ...rest } = args;
+  // A profile is a signed-in identity, so a host reaches only the ones its operator listed.
+  if (userId && userId !== ctx.userId && !(config.allowedUserIds || []).includes(userId)) {
+    throw new Error(`userId "${userId}" is not in CAMOFOX_MCP_USER_IDS`);
+  }
+  return {
+    args: rest,
+    ctx: { userId: userId || ctx.userId, sessionKey: sessionKey || ctx.sessionKey },
+  };
 }
 
 /**

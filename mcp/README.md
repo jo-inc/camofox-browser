@@ -189,6 +189,10 @@ You should see 12 tools: `camofox_create_tab`, `camofox_snapshot`, `camofox_clic
 | `camofox_close_tab` | Close a tab |
 | `camofox_import_cookies` | Import a Netscape cookie file (needs `CAMOFOX_API_KEY`) |
 
+### Plugin tools
+
+Plugins loaded in the REST server can declare their own tools (for example `camofox_youtube_transcript` from the YouTube plugin). The MCP server does not hardcode them: it fetches `GET /plugins/tools` from `CAMOFOX_BASE_URL` each time the host lists tools and adds them after the built-in ones. The fetch uses the same `CAMOFOX_ACCESS_KEY` (or `CAMOFOX_API_KEY`) bearer as tool calls and gives up after 2 seconds. If the REST server is down or too old to have that route, only the built-in tools are listed and the MCP server retries in the background (2 s, doubling up to 60 s); when the plugin tool set changes it sends `notifications/tools/list_changed` so the host can list again.
+
 ## Workflow
 
 Every interaction follows the same shape — **snapshot before you act**:

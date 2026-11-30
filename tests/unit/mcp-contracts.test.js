@@ -88,8 +88,8 @@ afterEach(() => {
 
 // --- Schema sanity ----------------------------------------------------------
 describe('TOOL_DEFS', () => {
-  test('exposes exactly 31 tools', () => {
-    expect(TOOL_DEFS).toHaveLength(31);
+  test('exposes exactly 32 tools', () => {
+    expect(TOOL_DEFS).toHaveLength(32);
   });
 
   test('click accepts coordinates and semantic preconditions', () => {
@@ -113,6 +113,28 @@ describe('TOOL_DEFS', () => {
       { type: 'array', items: { type: 'string' }, minItems: 1 },
     ]);
     expect(Object.keys(schema.properties)).toEqual(['tabId', 'path', 'ref', 'selector', 'timeout', 'userId', 'sessionKey']);
+  });
+
+  test('events_wait uses bounded integers and type-shaped filters', () => {
+    const def = TOOL_DEFS.find((t) => t.name === 'camofox_events_wait');
+    const p = def.inputSchema.properties;
+    expect(p.after).toMatchObject({ type: 'integer', minimum: 0 });
+    expect(p.after.maximum).toBeUndefined();
+    expect(p.timeoutMs).toMatchObject({ type: 'integer', minimum: 0, maximum: 50000 });
+    expect(p.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 500 });
+    expect(p.types).toMatchObject({
+      type: 'array',
+      maxItems: 20,
+      items: { type: 'string', maxLength: 100, pattern: '^[a-z0-9][a-z0-9._-]*$' },
+    });
+    const re = new RegExp(p.types.items.pattern);
+    expect(re.test('x.dm')).toBe(true);
+    expect(re.test('a,b')).toBe(false);
+    expect(def.description).toMatch(/max 50000/);
+    expect(def.description).toMatch(/tool call timeout/);
+    expect(def.description).toMatch(/by a plugin/);
+    expect(def.description).not.toMatch(/\bX plugin\b/);
+    expect(def.inputSchema.required).toEqual([]);
   });
 
   test('screenshot exposes an optional fullPage boolean', () => {
@@ -171,6 +193,10 @@ describe('buildRequest', () => {
     ['camofox_links', { tabId: 't1', limit: 10, offset: 20 }, { method: 'GET', path: '/tabs/t1/links?userId=u1&limit=10&offset=20', auth: 'accessKey', kind: 'json' }],
     ['camofox_images', { tabId: 't1' }, { method: 'GET', path: '/tabs/t1/images?userId=u1', auth: 'accessKey', kind: 'json' }],
     ['camofox_images', { tabId: 't1', includeData: true, maxBytes: 1000, limit: 5 }, { method: 'GET', path: '/tabs/t1/images?userId=u1&limit=5&includeData=true&maxBytes=1000', auth: 'accessKey', kind: 'json' }],
+    ['camofox_events_wait', {}, { method: 'GET', path: '/events?userId=u1', auth: 'accessKey', kind: 'json' }],
+    ['camofox_events_wait', { after: 12, timeoutMs: 5000, limit: 50, source: 'x', types: ['dm', 'mention'] }, { method: 'GET', path: '/events?userId=u1&after=12&timeoutMs=5000&limit=50&source=x&types=dm%2Cmention', auth: 'accessKey', kind: 'json' }],
+    ['camofox_events_wait', { after: 0, timeoutMs: 0 }, { method: 'GET', path: '/events?userId=u1&after=0&timeoutMs=0', auth: 'accessKey', kind: 'json' }],
+    ['camofox_events_wait', { timeoutMs: 60000 }, { method: 'GET', path: '/events?userId=u1&timeoutMs=50000', auth: 'accessKey', kind: 'json' }],
     ['camofox_snapshot', { tabId: 't1', annotateScreenshot: true }, { method: 'GET', path: '/tabs/t1/snapshot?userId=u1&includeScreenshot=true&annotateScreenshot=true', auth: 'accessKey', kind: 'snapshot' }],
   ])('%s → %s %s (auth=%s)', (name, args, expected) => {
     const spec = buildRequest(name, args, CTX);

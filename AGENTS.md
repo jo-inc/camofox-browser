@@ -84,6 +84,19 @@ GET /tabs/:tabId/links?userId=agent1&limit=50
 DELETE /tabs/:tabId?userId=agent1
 ```
 
+### Wait for Events
+```bash
+GET /events?userId=agent1&after=0&timeoutMs=25000&limit=100&source=x&types=dm,mention
+```
+Returns events published for the user's profile by plugins, with a `cursor`. Returns at once if events newer than `after` exist, otherwise waits up to `timeoutMs` (0-60000, default 25000). Pass the returned `cursor` as `after` next time. `missed: true` means events were dropped before they were read; it is reported once, as the returned `cursor` moves past the gap. MCP tool: `camofox_events_wait` (`timeoutMs` capped at 50000).
+
+### Event Stream (SSE)
+```bash
+GET /events/stream?userId=agent1&source=x&types=dm,mention
+# Resume with the Last-Event-ID header (or ?after=N); with neither, only new events arrive
+```
+Same events as Server-Sent Events (`id`, `event`, `data` per event). A `missed` event is sent first when events were dropped before the resume point. HTTP only, not an MCP tool.
+
 ## Search Macros
 
 Use these instead of constructing URLs:
@@ -154,6 +167,7 @@ docker run -p 9377:9377 camofox-browser
 - `lib/snapshot.js` - Accessibility tree snapshot
 - `lib/macros.js` - Search macro URL expansion
 - `lib/plugins.js` - Plugin loader and event bus
+- `mcp/lib/plugin-tools.mjs` - Plugin-declared MCP tools: definition validation, schema, request building, and the MCP server's cache of `GET /plugins/tools`
 - `lib/auth.js` - Shared auth middleware (API key / loopback)
 - `camofox.config.json` - Plugin configuration (which plugins to load)
 - `plugins/` - Plugin directory (loaded per camofox.config.json)
@@ -243,6 +257,7 @@ Camofox has two front doors: the HTTP API and the agent tool interface (an MCP s
   4. Update the tool list in `scripts/test-mcp.mjs` (smoke test) and `README.md`.
 - **The parity gate**: `tests/unit/mcpHttpParity.test.js` fails if any `openapi.json` route is not either (a) reachable by a tool, or (b) explicitly allowlisted. The allowlist has two buckets: `INFRA_HTTP_ONLY` (health, metrics, start/stop, session admin, traces, download streaming, deprecated aliases -- not agent tools) and `TOOL_BACKLOG_HTTP_ONLY` (browser actions still missing a tool). **The backlog is currently empty and must stay that way** -- a genuinely non-tool route goes in `INFRA_HTTP_ONLY` with a reason; a tool-like route gets a tool. Do not grow the backlog.
 - **Keep tool schemas matching the real route**, not the OpenAPI doc if the two disagree (e.g. `/tabs/:tabId/wait` accepts `timeout`/`waitForNetwork`/`dismissConsent`). Verify against the handler in `server.js`.
+- **Plugin tools are MCP-only for now**: tools a plugin declares with `ctx.plugin.registerTool` (see "Declaring MCP tools") are served by the MCP server, not by the OpenClaw plugin, and do not go in `openclaw.plugin.json`. Plugin routes are not in `openapi.json`; their tool coverage is checked by `tests/unit/pluginToolParity.test.js` instead of the gate above.
 - After changes, run: `node scripts/test-mcp.mjs` (stdio smoke test) and `NODE_OPTIONS='--experimental-vm-modules' npx jest tests/unit/mcp-contracts.test.js tests/unit/mcpHttpParity.test.js`.
 
 ## Telemetry
@@ -333,6 +348,8 @@ export function register(app, ctx) {
 | `buildProxyUrl` | `function` | `buildProxyUrl(pool, proxyConfig)` -- get proxy URL for external requests |
 | `proxyPool` | `object\|null` | Proxy pool instance (null if no proxy configured) |
 | `failuresTotal` | `Counter` | Prometheus counter: `failuresTotal.labels(type, action).inc()` |
+| `plugin.registerTool` | `function` | `ctx.plugin.registerTool(def)` -- declare an MCP tool for one of the plugin's own routes (see "Declaring MCP tools") |
+| `plugin.publishEvent` | `function` | `ctx.plugin.publishEvent(userId, { type, data })` -- publish an event to a user's queue; `source` is set to the plugin name (see "Publishing events") |
 | `createMetric` | `async function` | Create a Prometheus metric registered to the shared registry (see below) |
 | `metricsRegistry` | `function` | `metricsRegistry()` -- raw prom-client Registry or null |
 
@@ -421,6 +438,42 @@ events.on('session:creating', ({ userId, contextOptions }) => {
   if (saved) contextOptions.storageState = saved;
 });
 ```
+
+### Declaring MCP tools
+
+A plugin can expose its routes to agents as MCP tools by calling `ctx.plugin.registerTool(def)` from `register()`. Order does not matter: route ownership is checked after `register()` returns.
+
+```js
+app.post('/my-plugin/lookup/:id', ctx.auth(), handler);
+
+ctx.plugin.registerTool({
+  name: 'camofox_my_plugin_lookup',
+  description: 'Look up a record by id',
+  inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  request: { method: 'POST', path: '/my-plugin/lookup/{id}' },
+});
+```
+
+- **Naming**: `camofox_<plugin>_<name>`, matching `^camofox_<plugin>_[a-z0-9_]+$`, with dashes in the plugin directory name written as underscores. Names must be unique across plugins and must not reuse a built-in tool name. Plugin names where one is a prefix of the other once dashes become underscores (e.g. `a` and `a-one`) share the `camofox_a_one_*` namespace and the first plugin to register a name wins, so avoid such names.
+- **Request**: `method` plus an `/express/{param}` style `path` (Express `:id` becomes `{id}`). `argsIn` (`body` or `query`), `userId` and `sessionKey` are optional and default sensibly. Do not declare `userId` or `sessionKey` in `inputSchema`; they are added for you.
+- **Route ownership**: every tool must match a route the same plugin registered during `register()` (same method, same path after converting `:id` to `{id}`). A plugin cannot expose core routes or another plugin's routes.
+- **Registration style**: only routes registered directly with `app.get/post/put/patch/delete` count. Routes mounted via `express.Router()`, `app.route()`, `app.all` or `app.use(path, ...)` cannot be tool targets; the parity test records them with method `ANY`, so they must be listed in `HTTP_ONLY_ROUTES` as `{ method: 'ANY', path, reason }`.
+- **Parity**: routes registered by plugins are checked by `tests/unit/pluginToolParity.test.js`. Every route a plugin mounts must be the target of one of its tools or appear in the `HTTP_ONLY_ROUTES` array the plugin exports (`[{ method, path, reason }]`, Express path syntax), which is for admin or operator routes that are not agent actions. Stale entries and routes listed in both places fail the test.
+- **Rollback**: if a definition is invalid, a name is taken, a tool has no matching route, or `register()` throws, all of that plugin's tools are removed and the plugin is not marked as loaded. Routes already mounted stay mounted.
+
+### Publishing events
+
+A plugin can publish small JSON events to a user's event queue with `ctx.plugin.publishEvent(userId, { type, data })`. It returns the stored event, or `undefined` when the host runs without an event queue (a warning is logged once per plugin).
+
+```js
+ctx.plugin.publishEvent(userId, { type: 'my-plugin.item-ready', data: { id: 'abc' } });
+```
+
+- **Source**: the event's `source` is always the plugin's directory name. Any `source` you pass is ignored, so a plugin cannot publish as another plugin.
+- **User id**: `userId` goes through `ctx.normalizeUserId`, so numbers and strings map to the same queue.
+- **Validation**: an invalid `type`, oversized `data`, a missing `userId` or a non-object event throws an error with `code: 'invalid_event'`. The type `missed` is reserved (it is the SSE stream's own frame name). Catch the error if the event is optional.
+- **Limits**: each user keeps at most `CAMOFOX_EVENTS_MAX_PER_USER` events (default 1000) for at most `CAMOFOX_EVENTS_MAX_AGE_MS` (default 3600000, one hour). Older events are dropped first.
+- **Memory**: the queue is in memory with no global cap. Per user: up to `CAMOFOX_EVENTS_MAX_PER_USER` events of up to 64 KiB of data each, up to 10 waiting readers (long-polls and SSE streams; a new one ends the oldest), and one number (the highest dropped id) kept for every user whose queue ever dropped events.
 
 ### System Packages (`apt.txt`) and Post-Install Hooks
 

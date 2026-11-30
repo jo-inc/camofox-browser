@@ -46,6 +46,11 @@ async function removeIfExists(p) {
   }
 }
 
+/** Routes this plugin mounts that are deliberately not exposed as MCP tools. */
+export const HTTP_ONLY_ROUTES = [
+  { method: 'DELETE', path: '/sessions/:userId/storage_state', reason: 'session admin: wipes saved profile state' },
+];
+
 export async function register(app, ctx, pluginConfig = {}) {
   const { events, config, log } = ctx;
 

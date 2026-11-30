@@ -83,7 +83,7 @@ The Docker image includes yt-dlp. For local dev, install it for the `/youtube/tr
 openclaw plugins install @askjo/camofox-browser
 ```
 
-**Full HTTP ↔ agent-tool parity.** Every browser action Camofox exposes over HTTP is also a first-class MCP / OpenClaw tool, defined once in a single shared contract (`mcp/lib/tool-contracts.mjs`) so the two front doors can never drift. A build-time parity gate (`tests/unit/mcpHttpParity.test.js`) fails if a new browser action is added to the HTTP API without a matching tool. There are **31 tools**:
+**Full HTTP ↔ agent-tool parity.** Every browser action Camofox exposes over HTTP is also a first-class MCP / OpenClaw tool, defined once in a single shared contract (`mcp/lib/tool-contracts.mjs`) so the two front doors can never drift. A build-time parity gate (`tests/unit/mcpHttpParity.test.js`) fails if a new browser action is added to the HTTP API without a matching tool. There are **32 tools**:
 
 **Tabs & navigation:** `camofox_create_tab` | `camofox_list_tabs` | `camofox_close_tab` | `camofox_activate` | `camofox_navigate` | `camofox_back` | `camofox_forward` | `camofox_refresh` | `camofox_wait`
 
@@ -92,6 +92,10 @@ openclaw plugins install @askjo/camofox-browser
 **Interacting:** `camofox_click` | `camofox_type` | `camofox_press` | `camofox_select` | `camofox_scroll` | `camofox_mouse_wheel` | `camofox_drag` | `camofox_upload` | `camofox_viewport`
 
 **Scripting & state:** `camofox_evaluate` | `camofox_init_script` | `camofox_import_cookies` | `camofox_export_storage_state` | `camofox_import_local_storage`
+
+**Events:** `camofox_events_wait`
+
+Enabled plugins can add tools of their own, named `camofox_<plugin>_<name>`. The YouTube plugin adds `camofox_youtube_transcript`; the live list is served at `GET /plugins/tools`.
 
 ### Standalone
 
@@ -585,6 +589,19 @@ curl -X POST http://localhost:9377/tabs/TAB_ID/navigate \
 | `POST` | `/tabs/:id/forward` | Go forward |
 | `POST` | `/tabs/:id/refresh` | Refresh page |
 
+### Events
+
+Each user has an in-memory event queue that plugins publish into (for example a site plugin reporting a new message). Events have increasing numeric ids. `GET /events` is a cursor read: pass the `cursor` from the previous response as `after`, and the call returns at once if newer events exist, otherwise waits up to `timeoutMs` (default 25000, max 60000; `0` returns immediately). `limit` (1-500, default 100), `source` and `types` (comma-separated) filter the result. If the queue dropped events you had not read yet, the response has `missed: true`, reported once: the returned `cursor` moves past the gap, so the next call with it is not `missed` again. Agents use the `camofox_events_wait` tool for this (its `timeoutMs` is capped at 50000 to stay under a 60 s tool call timeout).
+
+`GET /events/stream` serves the same events as Server-Sent Events, for clients that prefer a push connection. Send `Last-Event-ID` (or `after`) to replay from a cursor; without either you only see new events. A `missed` event is sent when events were dropped before the replay, and a comment ping keeps idle connections open. The replay waits for the client to read it, however large. If more than 1 MiB of new events piles up while the replay is still being read, or once it has caught up a client stops reading and more than 1 MiB is waiting for it, the stream is closed and the client can reconnect with `Last-Event-ID`.
+
+The queue lives in memory and has no global cap. Per user it holds at most `CAMOFOX_EVENTS_MAX_PER_USER` events of up to 64 KiB of data each, for at most `CAMOFOX_EVENTS_MAX_AGE_MS`, and at most 10 waiting readers (long-polls and streams together; a new one ends the oldest). One number (the highest dropped id) is kept for every user whose queue ever dropped events. `DELETE /sessions/:userId` clears the user's queue. The event type `missed` is reserved.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/events` | Read or wait for events. Query params: `userId`, `after`, `timeoutMs`, `limit`, `source`, `types` |
+| `GET` | `/events/stream` | SSE stream of events. Query params: `userId`, `after`, `source`, `types`; header `Last-Event-ID` |
+
 ### YouTube Transcript
 
 | Method | Endpoint | Description |
@@ -670,6 +687,8 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `HANDLER_TIMEOUT_MS` | Max time for any handler | `30000` (30s) |
 | `CAMOFOX_SHUTDOWN_TIMEOUT_MS` | Maximum time graceful shutdown waits for persistence checkpoints and browser/session cleanup before forcing exit. Must be a positive integer. | `45000` (45s) |
 | `MAX_CONCURRENT_PER_USER` | Concurrent request cap per user | `3` |
+| `CAMOFOX_EVENTS_MAX_PER_USER` | Max events kept in each user's in-memory event queue; the oldest are dropped first | `1000` |
+| `CAMOFOX_EVENTS_MAX_AGE_MS` | Events older than this are dropped from the event queue | `3600000` (1h) |
 | `MAX_OLD_SPACE_SIZE` | Node.js V8 JavaScript-heap limit (MB), passed to `node --max-old-space-size`. Raise it (e.g. `256`/`512`) if the Node process hits heap-allocation errors under heavy load. Note: this caps only the JS heap -- it does **not** bound the Camoufox/Firefox process tree or large external buffers (screenshots, download artifacts), which are the usual drivers of native-memory growth. For those, see `BROWSER_RSS_RESTART_THRESHOLD_MB` and `NATIVE_MEM_RESTART_THRESHOLD_MB`. | `128` |
 | `BROWSER_RSS_RESTART_THRESHOLD_MB` | Restart the browser when the Camoufox/Firefox process-tree RSS grows past this. Runs in both idle and active phases (active-phase restarts close live sessions first, so clients get a retryable `503`). | `1500` |
 | `NATIVE_MEM_RESTART_THRESHOLD_MB` | Restart the browser when Node's native (non-heap) memory grows past this above its idle baseline. Checked only while idle. | `300` |
