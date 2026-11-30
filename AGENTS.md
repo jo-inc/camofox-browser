@@ -84,6 +84,19 @@ GET /tabs/:tabId/links?userId=agent1&limit=50
 DELETE /tabs/:tabId?userId=agent1
 ```
 
+### Wait for Events
+```bash
+GET /events?userId=agent1&after=0&timeoutMs=25000&limit=100&source=x&types=dm,mention
+```
+Returns events published for the user's profile by plugins, with a `cursor`. Returns at once if events newer than `after` exist, otherwise waits up to `timeoutMs` (0-60000, default 25000). Pass the returned `cursor` as `after` next time. `missed: true` means events were dropped before they were read; it is reported once, as the returned `cursor` moves past the gap. MCP tool: `camofox_events_wait` (`timeoutMs` capped at 50000).
+
+### Event Stream (SSE)
+```bash
+GET /events/stream?userId=agent1&source=x&types=dm,mention
+# Resume with the Last-Event-ID header (or ?after=N); with neither, only new events arrive
+```
+Same events as Server-Sent Events (`id`, `event`, `data` per event). A `missed` event is sent first when events were dropped before the resume point. HTTP only, not an MCP tool.
+
 ## Search Macros
 
 Use these instead of constructing URLs:
@@ -336,6 +349,7 @@ export function register(app, ctx) {
 | `proxyPool` | `object\|null` | Proxy pool instance (null if no proxy configured) |
 | `failuresTotal` | `Counter` | Prometheus counter: `failuresTotal.labels(type, action).inc()` |
 | `plugin.registerTool` | `function` | `ctx.plugin.registerTool(def)` -- declare an MCP tool for one of the plugin's own routes (see "Declaring MCP tools") |
+| `plugin.publishEvent` | `function` | `ctx.plugin.publishEvent(userId, { type, data })` -- publish an event to a user's queue; `source` is set to the plugin name (see "Publishing events") |
 | `createMetric` | `async function` | Create a Prometheus metric registered to the shared registry (see below) |
 | `metricsRegistry` | `function` | `metricsRegistry()` -- raw prom-client Registry or null |
 
@@ -446,6 +460,20 @@ ctx.plugin.registerTool({
 - **Registration style**: only routes registered directly with `app.get/post/put/patch/delete` count. Routes mounted via `express.Router()`, `app.route()`, `app.all` or `app.use(path, ...)` cannot be tool targets; the parity test records them with method `ANY`, so they must be listed in `HTTP_ONLY_ROUTES` as `{ method: 'ANY', path, reason }`.
 - **Parity**: routes registered by plugins are checked by `tests/unit/pluginToolParity.test.js`. Every route a plugin mounts must be the target of one of its tools or appear in the `HTTP_ONLY_ROUTES` array the plugin exports (`[{ method, path, reason }]`, Express path syntax), which is for admin or operator routes that are not agent actions. Stale entries and routes listed in both places fail the test.
 - **Rollback**: if a definition is invalid, a name is taken, a tool has no matching route, or `register()` throws, all of that plugin's tools are removed and the plugin is not marked as loaded. Routes already mounted stay mounted.
+
+### Publishing events
+
+A plugin can publish small JSON events to a user's event queue with `ctx.plugin.publishEvent(userId, { type, data })`. It returns the stored event, or `undefined` when the host runs without an event queue (a warning is logged once per plugin).
+
+```js
+ctx.plugin.publishEvent(userId, { type: 'my-plugin.item-ready', data: { id: 'abc' } });
+```
+
+- **Source**: the event's `source` is always the plugin's directory name. Any `source` you pass is ignored, so a plugin cannot publish as another plugin.
+- **User id**: `userId` goes through `ctx.normalizeUserId`, so numbers and strings map to the same queue.
+- **Validation**: an invalid `type`, oversized `data`, a missing `userId` or a non-object event throws an error with `code: 'invalid_event'`. The type `missed` is reserved (it is the SSE stream's own frame name). Catch the error if the event is optional.
+- **Limits**: each user keeps at most `CAMOFOX_EVENTS_MAX_PER_USER` events (default 1000) for at most `CAMOFOX_EVENTS_MAX_AGE_MS` (default 3600000, one hour). Older events are dropped first.
+- **Memory**: the queue is in memory with no global cap. Per user: up to `CAMOFOX_EVENTS_MAX_PER_USER` events of up to 64 KiB of data each, up to 10 waiting readers (long-polls and SSE streams; a new one ends the oldest), and one number (the highest dropped id) kept for every user whose queue ever dropped events.
 
 ### System Packages (`apt.txt`) and Post-Install Hooks
 

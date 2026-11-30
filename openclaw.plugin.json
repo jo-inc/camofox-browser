@@ -143,6 +143,7 @@
       "camofox_select",
       "camofox_viewport",
       "camofox_wait",
+      "camofox_events_wait",
       "camofox_extract",
       "camofox_links",
       "camofox_images",

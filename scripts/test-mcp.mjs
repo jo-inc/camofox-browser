@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Self-contained smoke test for mcp/server.mjs — no Jest, no camofox REST server.
-// Run 1 (nothing listening): handshake completes, exactly the 31 built-in tools
+// Run 1 (nothing listening): handshake completes, exactly the 32 built-in tools
 // are listed with valid schemas, and an unknown tool call returns isError.
 // Run 2: a stub HTTP server answers GET /plugins/tools with one plugin tool,
 // which must be listed after the built-ins, and no tools/list_changed may be
@@ -47,6 +47,7 @@ const EXPECTED_TOOLS = [
   "camofox_select",
   "camofox_viewport",
   "camofox_wait",
+  "camofox_events_wait",
   "camofox_extract",
   "camofox_links",
   "camofox_images",
@@ -188,7 +189,7 @@ async function builtinsOnly() {
   const list = await mcp.call("tools/list", {});
   const tools = list.result.tools;
   const names = tools.map((t) => t.name).sort();
-  check("lists exactly 31 tools", tools.length === 31, `got ${tools.length}`);
+  check("lists exactly 32 tools", tools.length === 32, `got ${tools.length}`);
   check("tool names match expected", names.join(",") === [...EXPECTED_TOOLS].sort().join(","), `got: ${names.join(",")}`);
 
   for (const t of tools) {
@@ -246,10 +247,10 @@ async function withPluginTools() {
 
     const list = await mcp.call("tools/list", {});
     const tools = list.result.tools;
-    check("lists 32 tools", tools.length === 32, `got ${tools.length}`);
+    check("lists 33 tools", tools.length === 33, `got ${tools.length}`);
     const yt = tools.find((t) => t.name === "camofox_youtube_transcript");
     check("lists camofox_youtube_transcript", !!yt);
-    check("plugin tool comes after the built-ins", tools.findIndex((t) => t.name === "camofox_youtube_transcript") === 31);
+    check("plugin tool comes after the built-ins", tools.findIndex((t) => t.name === "camofox_youtube_transcript") === 32);
     check("plugin tool has an object inputSchema", yt?.inputSchema?.type === "object" && typeof yt.inputSchema.properties === "object");
     check("plugin tool schema keeps its own properties", !!yt?.inputSchema?.properties?.url);
     check("plugin tool schema has no userId", yt?.inputSchema?.properties?.userId === undefined, "userId must not be exposed for a host-default call");
@@ -297,7 +298,7 @@ async function lateRestServer() {
   try {
     await mcp.handshake();
     const first = await mcp.call("tools/list", {});
-    check("lists only built-ins while REST is down", first.result.tools.length === 31, `got ${first.result.tools.length}`);
+    check("lists only built-ins while REST is down", first.result.tools.length === 32, `got ${first.result.tools.length}`);
 
     up = true;
 
