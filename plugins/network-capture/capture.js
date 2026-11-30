@@ -29,9 +29,14 @@ async function raceWithTimeout(promise, ms) {
   }
 }
 
+// maxBodyBytes counts UTF-8 bytes, and the cut backs off to a character boundary so no character is split.
 function truncate(body, maxBodyBytes) {
   const text = typeof body === 'string' ? body : String(body ?? '');
-  return text.length > maxBodyBytes ? text.slice(0, maxBodyBytes) + TRUNCATED_MARKER : text;
+  if (Buffer.byteLength(text, 'utf8') <= maxBodyBytes) return text;
+  const bytes = Buffer.from(text, 'utf8');
+  let end = maxBodyBytes;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString('utf8') + TRUNCATED_MARKER;
 }
 
 /**

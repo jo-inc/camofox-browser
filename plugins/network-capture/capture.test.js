@@ -177,6 +177,30 @@ describe('captureResponses', () => {
     expect(result.captures[1].body).toBe(`${BODY_ERROR_PREFIX}body unavailable`);
     expect(result.pendingBodies).toBe(0);
   });
+
+  test('counts maxBodyBytes in UTF-8 bytes and never splits a character', async () => {
+    const page = fakePage();
+    const cjk = '中'.repeat(1024); // 3 bytes each: 3072 bytes in 1024 UTF-16 units
+    const emoji = 'ab' + '😀'.repeat(300); // the 1024-byte cut lands inside an emoji
+    const result = await captureResponses(page, {
+      ...baseOpts,
+      maxBodyBytes: 1024,
+      sleep: async () => {
+        page.emit('response', fakeResponse('https://x.test/graphql/cjk', { text: async () => cjk }));
+        page.emit('response', fakeResponse('https://x.test/graphql/emoji', { text: async () => emoji }));
+        page.emit('response', fakeResponse('https://x.test/graphql/fits', { text: async () => '中'.repeat(341) }));
+      },
+    });
+
+    const [a, b, c] = result.captures.map((x) => x.body);
+    expect(a).toBe('中'.repeat(341) + TRUNCATED_MARKER); // 1023 bytes: a 342nd would make 1026
+    expect(b).toBe('ab' + '😀'.repeat(255) + TRUNCATED_MARKER); // 1022 bytes
+    expect(b).not.toMatch(/\uFFFD/);
+    expect(c).toBe('中'.repeat(341));
+    for (const body of [a, b]) {
+      expect(Buffer.byteLength(body.slice(0, -TRUNCATED_MARKER.length), 'utf8')).toBeLessThanOrEqual(1024);
+    }
+  });
 });
 
 describe('captureRequests', () => {
@@ -201,6 +225,17 @@ describe('captureRequests', () => {
       headers: { authorization: 'Bearer x' },
     });
     expect(page.listenerCount('request')).toBe(0);
+  });
+
+  test('truncates multibyte post data by UTF-8 bytes', async () => {
+    const page = fakePage();
+    const result = await captureRequests(page, {
+      ...baseOpts,
+      maxBodyBytes: 1024,
+      sleep: async () => { page.emit('request', fakeRequest('https://x.test/graphql', { postData: '中'.repeat(1024) })); },
+    });
+
+    expect(result.captures[0].body).toBe('中'.repeat(341) + TRUNCATED_MARKER);
   });
 
   test('omits headers when includeHeaders is false', async () => {
