@@ -27,6 +27,6 @@ Disabled by default. Enable with `ENABLE_NETWORK_CAPTURE=1` env var or `"network
 
 ## Safety
 
-- `urlPattern` is length-capped and rejects nested quantifiers (`(a+)+`) so a pathological regex can't run against every URL the browser sees
+- `urlPattern` is length-capped and is not a regex: literal text with `*` wildcards and `|` alternatives, matched in linear time, so no pattern can backtrack against every URL the browser sees
 - `durationMs`, `maxCaptures` and `maxBodyBytes` are range-checked; out-of-range values are rejected with 400, never clamped
 - Response bodies still in flight when the window closes are awaited for up to 5s; any still pending are returned as `__BODY_PENDING__` and counted in `pendingBodies`

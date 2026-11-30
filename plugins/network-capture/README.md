@@ -62,7 +62,7 @@ Captures outgoing requests.
 | Field | Type | Default | Range | Notes |
 |-------|------|---------|-------|-------|
 | `userId` | string | — | — | Required |
-| `urlPattern` | string | `graphql` | ≤ 200 chars | Case-insensitive regex; nested quantifiers such as `(a+)+` are rejected |
+| `urlPattern` | string | `graphql` | ≤ 200 chars | Case-insensitive text the URL must contain; `*` matches any run of characters, `\|` separates alternatives. Not a regex |
 | `durationMs` | number | `15000` | 100–60000 | Capture window |
 | `maxCaptures` | number | `100` | 1–500 | Further matches are counted in `droppedByLimit` |
 | `maxBodyBytes` | number | `1000000` (responses), `200000` (requests) | 1024–5000000 | Longer bodies are cut and end with `__TRUNCATED__` |

@@ -2,11 +2,10 @@
  * Client-input validation for /tabs/:tabId/capture-network and
  * /tabs/:tabId/capture-requests.
  *
- * Both routes take a user-supplied regular expression and numeric limits. Every
+ * Both routes take a user-supplied URL filter and numeric limits. Every
  * invalid value must surface as a 400 with an actionable message, never as an
- * internal error: `new RegExp(userInput)` throws a SyntaxError that would
- * otherwise become a 500, and out-of-range durations/limits would either
- * silently clamp or blow the handler budget.
+ * internal error, and out-of-range durations/limits would either silently
+ * clamp or blow the handler budget.
  */
 
 import { validateRange } from '../../lib/interaction-params.js';
@@ -25,18 +24,14 @@ function invalid(error, code) {
 }
 
 /**
- * Best-effort catastrophic-backtracking guard: flags a quantified group that is
- * itself quantified, e.g. `(a+)+`, `(.*)*`, `(x{2,}){3,}`. This is a heuristic,
- * not a proof of safety -- it exists so a trivially exponential pattern can't be
- * pushed through page.on('response') for every URL the browser sees.
- */
-export function hasNestedQuantifier(pattern) {
-  return /\([^()]*(?:[*+]|\{\d+,\d*\})[^()]*\)\s*(?:[*+]|\{\d+,\d*\})/.test(pattern);
-}
-
-/**
- * Validate and compile a user-supplied URL filter.
- * @returns {{ok: true, regex: RegExp, urlPattern: string}|{ok: false, error: string, code: string}}
+ * Validate and compile a user-supplied URL filter: case-insensitive text that
+ * the URL must contain, `*` for any run of characters, `|` between
+ * alternatives. Not a regex: both listeners test every URL the browser sees
+ * synchronously, and no regex check rules out catastrophic backtracking
+ * (`((a+))+$` passed the old nested-quantifier heuristic and blocked the
+ * event loop for seconds). Matching is a left-to-right indexOf per segment,
+ * linear in the URL length.
+ * @returns {{ok: true, regex: {test(url: string): boolean}, urlPattern: string}|{ok: false, error: string, code: string}}
  */
 export function compileUrlPattern(urlPattern) {
   if (typeof urlPattern !== 'string' || !urlPattern.trim()) {
@@ -45,19 +40,24 @@ export function compileUrlPattern(urlPattern) {
   if (urlPattern.length > MAX_URL_PATTERN_LENGTH) {
     return invalid(`urlPattern too long (max ${MAX_URL_PATTERN_LENGTH} characters)`, 'invalid_url_pattern');
   }
-  if (hasNestedQuantifier(urlPattern)) {
-    return invalid(
-      'urlPattern rejected: nested quantifier (e.g. "(a+)+") risks catastrophic backtracking. Rewrite without a quantified group inside a quantifier.',
-      'invalid_url_pattern'
-    );
+  const alternatives = urlPattern.toLowerCase().split('|');
+  if (alternatives.some((alt) => !alt.trim())) {
+    return invalid('urlPattern has an empty alternative (check for a stray "|")', 'invalid_url_pattern');
   }
-  let regex;
-  try {
-    regex = new RegExp(urlPattern, 'i');
-  } catch (e) {
-    return invalid(`urlPattern is not a valid regular expression: ${e.message}`, 'invalid_url_pattern');
-  }
-  return { ok: true, regex, urlPattern };
+  const segmented = alternatives.map((alt) => alt.split('*').filter(Boolean));
+  const test = (url) => {
+    const u = String(url).toLowerCase();
+    return segmented.some((segments) => {
+      let from = 0;
+      for (const s of segments) {
+        const at = u.indexOf(s, from);
+        if (at < 0) return false;
+        from = at + s.length;
+      }
+      return true;
+    });
+  };
+  return { ok: true, regex: { test }, urlPattern };
 }
 
 function validateOptionalBoolean(name, raw, fallback) {

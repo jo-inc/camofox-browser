@@ -94,10 +94,9 @@ describe('network-capture routes (server)', () => {
     });
 
     test.each([
-      ['an invalid regular expression', { urlPattern: 'graphql(' }, /not a valid regular expression/i],
+      ['an empty alternative', { urlPattern: 'graphql||api' }, /empty alternative/i],
       ['an empty urlPattern', { urlPattern: '' }, /non-empty string/i],
       ['an over-long urlPattern', { urlPattern: 'a'.repeat(201) }, /too long/i],
-      ['a catastrophic-backtracking pattern', { urlPattern: '(a+)+$' }, /nested quantifier/i],
       ['durationMs above the cap', { durationMs: 600000 }, /durationMs out of range/i],
       ['durationMs below the floor', { durationMs: 5 }, /durationMs out of range/i],
       ['a non-numeric durationMs', { durationMs: '15000' }, /finite number/i],

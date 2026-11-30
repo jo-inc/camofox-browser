@@ -1,7 +1,6 @@
 import { describe, test, expect } from '@jest/globals';
 import {
   compileUrlPattern,
-  hasNestedQuantifier,
   parseCaptureParams,
   MAX_URL_PATTERN_LENGTH,
 } from './params.js';
@@ -17,11 +16,18 @@ describe('compileUrlPattern', () => {
     expect(result.regex.test('https://x.test/static/app.js')).toBe(false);
   });
 
-  test('rejects an invalid regular expression instead of throwing', () => {
-    const result = compileUrlPattern('graphql(');
+  test('rejects an empty alternative', () => {
+    const result = compileUrlPattern('graphql||api');
     expect(result.ok).toBe(false);
     expect(result.code).toBe('invalid_url_pattern');
-    expect(result.error).toMatch(/not a valid regular expression/i);
+    expect(result.error).toMatch(/empty alternative/i);
+  });
+
+  test('matches * as any run of characters, in order', () => {
+    const { regex } = compileUrlPattern('/api/*/users');
+    expect(regex.test('https://x.test/API/v2/users?id=1')).toBe(true);
+    expect(regex.test('https://x.test/users/api/v2')).toBe(false);
+    expect(compileUrlPattern('*').regex.test('https://x.test/')).toBe(true);
   });
 
   test.each([
@@ -41,19 +47,17 @@ describe('compileUrlPattern', () => {
     expect(result.error).toMatch(/too long/i);
   });
 
-  test('rejects nested quantifiers that risk catastrophic backtracking', () => {
-    for (const pattern of ['(a+)+$', '(.*)*x', '(ab{2,}){3,}']) {
-      const result = compileUrlPattern(pattern);
-      expect(result.ok).toBe(false);
-      expect(result.error).toMatch(/nested quantifier/i);
-    }
-  });
-
-  test('accepts ordinary alternation and quantifiers', () => {
-    for (const pattern of ['(graphql|api)+', 'https://[^/]+/graphql', 'v\\d+/batch']) {
-      expect(hasNestedQuantifier(pattern)).toBe(false);
-      expect(compileUrlPattern(pattern).ok).toBe(true);
-    }
+  test('treats regex syntax as literal text, so no pattern can backtrack', () => {
+    // '((a+))+$' got past the old nested-quantifier check; as a regex, 26 'a's then '!'
+    // blocked the event loop for seconds. The literal match comes first so the old
+    // regex fails here instead of hanging on the inputs below.
+    const { ok, regex } = compileUrlPattern('((a+))+$');
+    expect(ok).toBe(true);
+    expect(regex.test('https://x.test/((a+))+$')).toBe(true);
+    const started = Date.now();
+    expect(regex.test('https://x.test/' + 'a'.repeat(26) + '!')).toBe(false);
+    expect(regex.test('a'.repeat(100000) + '!')).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -82,7 +86,7 @@ describe('parseCaptureParams', () => {
     ['maxCaptures zero', { maxCaptures: 0 }, /maxCaptures out of range/],
     ['maxBodyBytes above cap', { maxBodyBytes: 50000000 }, /maxBodyBytes out of range/],
     ['maxBodyBytes as string', { maxBodyBytes: '1000' }, /finite number/],
-    ['invalid regex', { urlPattern: '[' }, /not a valid regular expression/],
+    ['an empty alternative', { urlPattern: 'graphql|' }, /empty alternative/],
     ['non-boolean includeHeaders', { includeHeaders: 'yes' }, /must be a boolean/],
   ])('rejects %s', (_label, body, expected) => {
     const result = parseCaptureParams({ userId: 'u1', ...body });
