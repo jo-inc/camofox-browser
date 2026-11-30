@@ -35,6 +35,9 @@ const INFRA_HTTP_ONLY = new Set([
   'GET /health',
   // Describes plugin tools for MCP hosts; not itself a browser action.
   'GET /plugins/tools',
+  // Long-lived SSE push stream for non-MCP consumers; a stream does not fit a
+  // tool call, and agents read the same events with camofox_events_wait.
+  'GET /events/stream',
   'GET /metrics',
   'POST /start',
   'POST /stop',

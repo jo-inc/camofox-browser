@@ -13,6 +13,8 @@ import { contextIdentityOptions, launchLocale } from './lib/browser-identity.js'
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
 import { createFlyHelpers } from './lib/fly.js';
 import { createPluginEvents, loadPlugins, typeEventPayload, createToolRegistry, pluginToolsHandler } from './lib/plugins.js';
+import { createEventQueue } from './lib/event-queue.js';
+import { eventsHandler, eventsStreamHandler } from './lib/event-routes.js';
 import { TOOL_NAMES } from './lib/mcp-tool-contracts.mjs';
 import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { createStorageStateExportHandler } from './lib/storage-state.js';
@@ -664,6 +666,13 @@ let _lastBrowserRestartAt = 0; // Timestamp of last browser relaunch (for stale 
 // TabState = { page, refs: Map<refId, {role, name, nth}>, visitedUrls: Set, downloads: Array, toolCalls: number }
 // Note: sessionKey was previously called listItemId - both are accepted for backward compatibility
 const sessions = new Map();
+
+// Per-user event queue (in memory). Plugins publish to it; readers use
+// GET /events and GET /events/stream. Not tied to browser sessions.
+const eventQueue = createEventQueue({
+  maxEventsPerUser: CONFIG.eventsMaxPerUser,
+  maxAgeMs: CONFIG.eventsMaxAgeMs,
+});
 
 const SESSION_TIMEOUT_MS = CONFIG.sessionTimeoutMs;
 const MAX_SNAPSHOT_NODES = 500;
@@ -7592,7 +7601,7 @@ app.delete('/sessions/:userId/traces/:filename', authMiddleware(), async (req, r
  *   delete:
  *     tags: [Sessions]
  *     summary: Destroy a user session
- *     description: Closes all tabs and cleans up state for the given userId.
+ *     description: Closes all tabs and cleans up state for the given userId, and clears the user's event queue.
  *     parameters:
  *       - name: userId
  *         in: path
@@ -7619,6 +7628,8 @@ app.delete('/sessions/:userId/traces/:filename', authMiddleware(), async (req, r
  *               $ref: '#/components/schemas/Error'
  */
 app.delete('/sessions/:userId', async (req, res) => {
+  // Events are user data too: drop them whether or not a browser session exists.
+  eventQueue.clear(normalizeUserId(req.params.userId));
   try {
     const userId = normalizeUserId(req.params.userId);
     const session = sessions.get(userId);
@@ -8758,6 +8769,9 @@ async function gracefulShutdown(signal) {
   }, CONFIG.shutdownTimeoutMs);
   forceTimeout.unref();
 
+  // End long-polls and event streams first: closing the HTTP server waits
+  // for open connections, and an SSE stream would otherwise hold it open.
+  eventQueue.close();
   server.close();
   stopMemoryReporter();
 
@@ -8814,7 +8828,7 @@ const pluginCtx = {
   VirtualDisplay,
 };
 const toolRegistry = createToolRegistry({ reservedNames: new Set(TOOL_NAMES) });
-const loadedPlugins = await loadPlugins(app, pluginCtx, { toolRegistry });
+const loadedPlugins = await loadPlugins(app, pluginCtx, { toolRegistry, eventQueue });
 
 /**
  * @openapi
@@ -8862,6 +8876,165 @@ const loadedPlugins = await loadPlugins(app, pluginCtx, { toolRegistry });
 // refuse even loopback callers and plugin tools would never show. The global
 // accessKeyMiddleware still gates this route when CAMOFOX_ACCESS_KEY is set.
 app.get('/plugins/tools', pluginToolsHandler(toolRegistry));
+
+/**
+ * @openapi
+ * /events:
+ *   get:
+ *     tags: [Sessions]
+ *     summary: Read or wait for a user's events
+ *     description: >-
+ *       Returns events published by plugins for this user after the `after`
+ *       cursor. If none are retained yet, waits up to `timeoutMs` for one.
+ *       Pass the returned `cursor` back as `after` on the next call. `missed`
+ *       is true when events after the cursor may have been dropped; it is
+ *       reported once, because the returned `cursor` then moves past the gap.
+ *       Does not create or need a browser session. Out-of-range values are
+ *       rejected, not clamped.
+ *     parameters:
+ *       - name: userId
+ *         in: query
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - name: after
+ *         in: query
+ *         required: false
+ *         description: Return events with an id greater than this cursor.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *           default: 0
+ *       - name: timeoutMs
+ *         in: query
+ *         required: false
+ *         description: How long to wait when no event is available; 0 returns immediately.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *           maximum: 60000
+ *           default: 25000
+ *       - name: limit
+ *         in: query
+ *         required: false
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 500
+ *           default: 100
+ *       - name: source
+ *         in: query
+ *         required: false
+ *         description: Only events from this plugin (at most 100 characters; empty means no filter).
+ *         schema:
+ *           type: string
+ *           maxLength: 100
+ *       - name: types
+ *         in: query
+ *         required: false
+ *         description: Comma-separated event types to keep (at most 20, each at most 100 characters; empty means no filter).
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Events after the cursor (possibly empty after a timeout).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 events:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       id:
+ *                         type: integer
+ *                       ts:
+ *                         type: integer
+ *                       source:
+ *                         type: string
+ *                       type:
+ *                         type: string
+ *                       data: {}
+ *                 cursor:
+ *                   type: integer
+ *                 missed:
+ *                   type: boolean
+ *       400:
+ *         description: Invalid query parameters.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
+// Behind the global accessKeyMiddleware only, like /plugins/tools.
+app.get('/events', eventsHandler(eventQueue, { normalizeUserId }));
+
+/**
+ * @openapi
+ * /events/stream:
+ *   get:
+ *     tags: [Sessions]
+ *     summary: Stream a user's events (Server-Sent Events)
+ *     description: >-
+ *       Keeps the connection open and sends each new event as an SSE frame
+ *       (`id`, `event` = event type, `data` = the event as JSON). With a
+ *       `Last-Event-ID` header (which wins) or an `after` parameter, retained
+ *       events after that id are replayed first, preceded by an
+ *       `event: missed` frame if some may have been dropped. Without either,
+ *       only events published after connecting are sent. A `: ping` comment is
+ *       sent every 15 seconds. The replay waits for the client to read it;
+ *       after it, a client that stops reading is disconnected once 1 MiB of
+ *       output is waiting, and can reconnect with Last-Event-ID.
+ *     parameters:
+ *       - name: userId
+ *         in: query
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - name: after
+ *         in: query
+ *         required: false
+ *         description: Replay retained events with an id greater than this. Ignored when Last-Event-ID is sent.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *       - name: Last-Event-ID
+ *         in: header
+ *         required: false
+ *         description: Resume point set by SSE clients on reconnect. An empty value counts as not sent.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *       - name: source
+ *         in: query
+ *         required: false
+ *         description: Only events from this plugin (at most 100 characters; empty means no filter).
+ *         schema:
+ *           type: string
+ *           maxLength: 100
+ *       - name: types
+ *         in: query
+ *         required: false
+ *         description: Comma-separated event types to keep (at most 20, each at most 100 characters; empty means no filter).
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: An event stream that stays open until the client disconnects or the server shuts down.
+ *         content:
+ *           text/event-stream:
+ *             schema:
+ *               type: string
+ *       400:
+ *         description: Invalid query parameters or Last-Event-ID header.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
+app.get('/events/stream', eventsStreamHandler(eventQueue, { normalizeUserId }));
 
 // --- OpenAPI docs (after all routes are registered) ---
 mountDocs(app);
