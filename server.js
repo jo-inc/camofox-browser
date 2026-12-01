@@ -2433,8 +2433,22 @@ async function withPageLoadDuration(action, fn) {
   }
 }
 
+// Firefox rejects a goto whose response is a file, though the download listener still saves it.
+const DOWNLOAD_STARTED = Object.freeze({ downloadStarted: true, status: () => null, headers: () => ({}) });
+
+function isDownloadStartingError(err) {
+  return /\bDownload is starting\b/.test(String(err?.message || ''));
+}
+
 async function navigatePage(page, url, { timeout = 30000 } = {}) {
-  const response = await page.goto(url, { waitUntil: 'commit', timeout });
+  let response;
+  try {
+    response = await page.goto(url, { waitUntil: 'commit', timeout });
+  } catch (err) {
+    if (isDownloadStartingError(err)) return DOWNLOAD_STARTED;
+    throw err;
+  }
+  if (response === DOWNLOAD_STARTED) return response;
   const contentType = response?.headers()?.['content-type']?.toLowerCase() || '';
   if (!contentType.startsWith('image/')) {
     await page.waitForLoadState('domcontentloaded', { timeout });
@@ -3529,6 +3543,9 @@ app.post('/pressure/cleanup', async (req, res) => {
  *                 navigationOk:
  *                   type: boolean
  *                   description: False when the optional initial document navigation returned HTTP 400 or higher.
+ *                 download:
+ *                   type: boolean
+ *                   description: Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change.
  *       400:
  *         description: Missing required fields.
  *         content:
@@ -3654,6 +3671,7 @@ app.post('/tabs', async (req, res) => {
         try {
           const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url));
           tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+          tabState.lastNavigationDownload = navigationResponse === DOWNLOAD_STARTED;
           recordNavSuccess(userId);
         } catch (navErr) {
           // A page closed by discardCreatedTab is not a navigation verdict.
@@ -3686,6 +3704,7 @@ app.post('/tabs', async (req, res) => {
             }
             const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(retryPage, url));
             tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+            tabState.lastNavigationDownload = navigationResponse === DOWNLOAD_STARTED;
             recordNavSuccess(userId);
           } else {
             if (recordNavFailure(userId)) {
@@ -3707,6 +3726,7 @@ app.post('/tabs', async (req, res) => {
         url: page.url(),
         httpStatus: tabState.lastNavigationHttpStatus,
         navigationOk: tabState.lastNavigationHttpStatus === null || tabState.lastNavigationHttpStatus < 400,
+        ...(tabState.lastNavigationDownload ? { download: true } : {}),
       };
     })();
 
@@ -3853,6 +3873,9 @@ app.post('/tabs', async (req, res) => {
  *                 navigationOk:
  *                   type: boolean
  *                   description: False when the final document returned an HTTP status of 400 or greater.
+ *                 download:
+ *                   type: boolean
+ *                   description: Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change.
  *       400:
  *         description: Bad request.
  *         content:
@@ -3891,6 +3914,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
       const searchFallbacks = getSearchFallbacks(macro, query);
       let searchFallback = null;
       let navigationHttpStatus = null;
+      let navigationDownload = false;
       
       if (!targetUrl) throw new Error('url or macro required');
       
@@ -3974,6 +3998,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
             ]);
             tabState.lastNavigationHttpStatus = typeof response?.status === 'function' ? response.status() : null;
             navigationHttpStatus = tabState.lastNavigationHttpStatus;
+            navigationDownload = response === DOWNLOAD_STARTED;
             if (response && response.status() >= 500) {
               tabState.lastSnapshot = null;
               throw Object.assign(
@@ -4208,6 +4233,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           refsAvailable: tabState.refs.size > 0,
           httpStatus: navigationHttpStatus,
           navigationOk: navigationHttpStatus === null || navigationHttpStatus < 400,
+          ...(navigationDownload ? { download: true } : {}),
           ...searchFallback,
         };
       }, navigationRequestTimeoutMs());
