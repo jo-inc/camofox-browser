@@ -605,6 +605,10 @@
                     "navigationOk": {
                       "type": "boolean",
                       "description": "False when the optional initial document navigation returned HTTP 400 or higher."
+                    },
+                    "download": {
+                      "type": "boolean",
+                      "description": "Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change."
                     }
                   }
                 }
@@ -796,6 +800,10 @@
                     "navigationOk": {
                       "type": "boolean",
                       "description": "False when the final document returned an HTTP status of 400 or greater."
+                    },
+                    "download": {
+                      "type": "boolean",
+                      "description": "Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change."
                     }
                   }
                 }

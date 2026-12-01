@@ -70,6 +70,45 @@ describe('Downloads and Images', () => {
       await client.cleanup();
     }
   });
+  // Firefox's goto rejects "Download is starting" for a URL that is a file, though the listener saves it.
+  const pollDownloads = async (client, tabId) => {
+    for (let i = 0; i < 40; i++) {
+      const { downloads } = await client.getDownloads(tabId, { includeData: false, consume: false });
+      if (downloads?.length) return downloads;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return [];
+  };
+
+  test('POST /tabs with a URL that is a file opens the tab and saves the file as a download', async () => {
+    const client = createClient(serverUrl);
+    try {
+      const tab = await client.createTab(`${testSiteUrl}/download-file`, { retries: 0 });
+      expect(tab.tabId).toBeDefined();
+      expect(tab.download).toBe(true);
+      expect(tab.navigationOk).toBe(true);
+      const downloads = await pollDownloads(client, tab.tabId);
+      expect(downloads.map((d) => d.suggestedFilename)).toEqual(['hello.txt']);
+    } finally {
+      await client.cleanup();
+    }
+  });
+
+  test('POST /tabs/:tabId/navigate to a file keeps the page and saves the file as a download', async () => {
+    const client = createClient(serverUrl);
+    try {
+      const { tabId } = await client.createTab(`${testSiteUrl}/download-page`);
+      const nav = await client.navigate(tabId, `${testSiteUrl}/download-file`);
+      expect(nav.ok).toBe(true);
+      expect(nav.download).toBe(true);
+      expect(nav.url).toBe(`${testSiteUrl}/download-page`);
+      const downloads = await pollDownloads(client, tabId);
+      expect(downloads.map((d) => d.suggestedFilename)).toEqual(['hello.txt']);
+    } finally {
+      await client.cleanup();
+    }
+  });
+
   test('POST /tabs/:tabId/fetch-current-resource saves an inline PDF as a download', async () => {
     const client = createClient(serverUrl);
     try {
