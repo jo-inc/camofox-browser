@@ -230,7 +230,7 @@
     "@types/node": "^22.0.0",
     "jest": "^30.4.2",
     "jest-junit": "^17.0.0",
-    "openclaw": "2026.9.4",
+    "openclaw": "2026.12.1",
     "pngjs": "^7.0.0",
     "typescript": "^5.7.0"
   },
