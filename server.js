@@ -47,7 +47,7 @@ import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { coalesceInflight } from './lib/inflight.js';
 import { INTERACTIVE_ROLES } from './lib/interactive-roles.js';
-import { SKIP_PATTERNS, normalizedAccessibleName, annotateAriaSnapshotRefs } from './lib/aria-annotate.js';
+import { SKIP_PATTERNS, normalizedAccessibleName, annotateAriaSnapshotRefs, annotateLegacySnapshotRefs } from './lib/aria-annotate.js';
 import { selectOption } from './lib/select-option.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
@@ -8389,25 +8389,7 @@ app.get('/snapshot', async (req, res) => {
     const structure = attachStructureRefs(await extractPageStructure(tabState.page), tabState.refs);
     let annotatedYaml = ariaYaml || '';
     if (annotatedYaml && tabState.refs.size > 0) {
-      const refsByKey = new Map();
-      for (const [refId, el] of tabState.refs) {
-        const key = `${el.role}:${el.name || ''}`;
-        if (!refsByKey.has(key)) refsByKey.set(key, refId);
-      }
-      
-      const lines = annotatedYaml.split('\n');
-      annotatedYaml = lines.map(line => {
-        const match = line.match(/^(\s*)-\s+(\w+)(?:\s+"([^"]*)")?/);
-        if (match) {
-          const [, indent, role, name] = match;
-          const key = `${role}:${name || ''}`;
-          const refId = refsByKey.get(key);
-          if (refId) {
-            return line.replace(/^(\s*-\s+\w+)/, `$1 [${refId}]`);
-          }
-        }
-        return line;
-      }).join('\n');
+      annotatedYaml = annotateLegacySnapshotRefs(annotatedYaml, tabState.refs);
     }
     
     tabState.lastSnapshot = annotatedYaml;
