@@ -3,6 +3,7 @@ import {
   SKIP_PATTERNS,
   normalizedAccessibleName,
   annotateAriaSnapshotRefs,
+  annotateLegacySnapshotRefs,
 } from '../../lib/aria-annotate.js';
 
 describe('normalizedAccessibleName', () => {
@@ -53,5 +54,19 @@ describe('annotateAriaSnapshotRefs', () => {
     const yaml = '- paragraph "hello"';
     const refs = new Map([['e1', { role: 'paragraph', name: 'hello', nth: 0 }]]);
     expect(annotateAriaSnapshotRefs(yaml, refs)).toBe(yaml);
+  });
+});
+
+
+describe('annotateLegacySnapshotRefs', () => {
+  test('gives repeated role+name rows distinct refs', () => {
+    const yaml = '- link "Home"\n- link "Home"';
+    const refs = new Map([
+      ['e3', { role: 'link', name: 'Home', nth: 0 }],
+      ['e5', { role: 'link', name: 'Home', nth: 1 }],
+    ]);
+    const out = annotateLegacySnapshotRefs(yaml, refs).split('\n');
+    expect(out[0]).toBe('- link "Home" [e3]');
+    expect(out[1]).toBe('- link "Home" [e5]');
   });
 });
