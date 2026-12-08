@@ -6,9 +6,11 @@
  * force / DOM / mouse-sequence fallbacks, which clicked again: a second form
  * submit, or a click on whatever sat at that spot on the next page.
  *
- * The fix checks whether the page URL changed since the click started
- * (waiting up to 1s, bounded by the remaining budget, for a committed
- * navigation) before any fallback, and treats the click as done if it did.
+ * The fix checks whether the page URL changed, or a main-frame navigation
+ * request started, since the click started (waiting up to 1s, bounded by the
+ * remaining budget) before any fallback, and treats the click as done if so.
+ * The request counts because a form POST whose response is slow commits no
+ * URL until the response arrives.
  */
 import { describe, test, expect } from '@jest/globals';
 import { readFileSync } from 'fs';
@@ -73,6 +75,66 @@ describe('createNavigationCheck', () => {
   });
 });
 
+function listeningPage(url, { hangWait = false } = {}) {
+  const page = fakePage(url);
+  const main = { name: 'main' };
+  page.listeners = new Map();
+  page.mainFrame = () => main;
+  page.on = (event, fn) => { page.listeners.set(event, fn); };
+  page.off = (event, fn) => { if (page.listeners.get(event) === fn) page.listeners.delete(event); };
+  page.emitRequest = ({ navigation = true, frame = main } = {}) => {
+    page.listeners.get('request')?.({ isNavigationRequest: () => navigation, frame: () => frame });
+  };
+  if (hangWait) {
+    page.waitForURL = (predicate, options) => {
+      page.waits.push(options);
+      return new Promise(() => {});
+    };
+  }
+  return page;
+}
+
+describe('createNavigationCheck: navigation requests', () => {
+  test('a main-frame navigation request counts before any URL commits', async () => {
+    const page = listeningPage('https://a.example/');
+    const navigated = createNavigationCheck(page);
+    page.emitRequest();
+    await expect(navigated(0)).resolves.toBe(true);
+    expect(page.waits).toHaveLength(0);
+  });
+
+  test('a request that starts during the wait ends the wait at once', async () => {
+    const page = listeningPage('https://a.example/', { hangWait: true });
+    const navigated = createNavigationCheck(page);
+    const result = navigated(1000);
+    page.emitRequest();
+    await expect(result).resolves.toBe(true);
+  });
+
+  test('subframe navigations and ordinary requests do not count', async () => {
+    const page = listeningPage('https://a.example/');
+    const navigated = createNavigationCheck(page);
+    page.emitRequest({ frame: { name: 'child' } });
+    page.emitRequest({ navigation: false });
+    await expect(navigated(1000)).resolves.toBe(false);
+  });
+
+  test('a request whose frame is gone is ignored', async () => {
+    const page = listeningPage('https://a.example/');
+    const navigated = createNavigationCheck(page);
+    page.listeners.get('request')({ isNavigationRequest: () => true, frame: () => { throw new Error('detached'); } });
+    await expect(navigated(0)).resolves.toBe(false);
+  });
+
+  test('dispose removes the listener', () => {
+    const page = listeningPage('https://a.example/');
+    const navigated = createNavigationCheck(page);
+    expect(page.listeners.has('request')).toBe(true);
+    navigated.dispose();
+    expect(page.listeners.has('request')).toBe(false);
+  });
+});
+
 describe('/click handler wiring', () => {
   const start = serverSrc.indexOf('const doClick = async (locatorOrSelector, isLocator) => {');
   const body = serverSrc.slice(start, serverSrc.indexOf('\n      };', start));
@@ -88,6 +150,10 @@ describe('/click handler wiring', () => {
     const catches = body.match(/catch \((err|forceErr)\) \{\s*if \(await clickNavigated\(\1\)\) return;/g) || [];
     expect(catches).toHaveLength(4);
     expect(body.match(/catch \(/g)).toHaveLength(4);
+  });
+
+  test('the request listener is removed when the click is over', () => {
+    expect(body).toMatch(/\} finally \{\s*navigatedSinceClick\.dispose\(\);\s*\}/);
   });
 
   test('the wait is bounded by the remaining budget', () => {
