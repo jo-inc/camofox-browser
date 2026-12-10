@@ -148,6 +148,29 @@ describe('Cookie endpoint - field sanitization', () => {
     expect(data.error).toContain('Missing');
   });
 
+  test('caps expiry at 400 days so the browser keeps the cookie', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const cookies = [
+      { name: 'far', value: '1', domain: '.example.com', path: '/', expires: before + 10 * 365 * 24 * 60 * 60 },
+      { name: 'near', value: '2', domain: '.example.com', path: '/', expires: before + 30 * 24 * 60 * 60 },
+    ];
+    const res = await postCookies('expiry-cap', cookies, {
+      Authorization: `Bearer ${TEST_API_KEY}`,
+    });
+    expect(res.status).toBe(200);
+
+    const stateRes = await fetch(`${serverUrl}/sessions/expiry-cap/storage_state`, {
+      headers: { Authorization: `Bearer ${TEST_API_KEY}` },
+    });
+    expect(stateRes.status).toBe(200);
+    const { cookies: stored } = await stateRes.json();
+    const byName = Object.fromEntries(stored.map((c) => [c.name, c]));
+    expect(Object.keys(byName).sort()).toEqual(['far', 'near']);
+    expect(byName.far.expires).toBeGreaterThan(before + 399 * 24 * 60 * 60);
+    expect(byName.far.expires).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 400 * 24 * 60 * 60);
+    expect(Math.round(byName.near.expires)).toBe(cookies[1].expires);
+  });
+
   test('preserves sameSite field', async () => {
     const cookies = [
       {
