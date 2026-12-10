@@ -417,6 +417,9 @@ function validateUrl(url) {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
+// Firefox drops cookies set to expire more than 400 days ahead instead of capping them.
+const COOKIE_MAX_LIFETIME_SECONDS = 400 * 24 * 60 * 60;
+
 app.post('/sessions/:userId/cookies', express.json({ limit: '512kb' }), async (req, res) => {
   try {
     if (CONFIG.apiKey) {
@@ -471,11 +474,13 @@ app.post('/sessions/:userId/cookies', express.json({ limit: '512kb' }), async (r
     }
 
     const allowedFields = ['name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite'];
+    const maxExpires = Math.floor(Date.now() / 1000) + COOKIE_MAX_LIFETIME_SECONDS;
     const sanitized = cookies.map(c => {
       const clean = {};
       for (const k of allowedFields) {
         if (c[k] !== undefined) clean[k] = c[k];
       }
+      if (typeof clean.expires === 'number' && clean.expires > maxExpires) clean.expires = maxExpires;
       return clean;
     });
 
