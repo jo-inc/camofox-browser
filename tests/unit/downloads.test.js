@@ -148,6 +148,50 @@ describe('lib/downloads', () => {
     });
   });
 
+  describe('blob downloads', () => {
+    const blobTab = () => {
+      const tab = { downloads: [], downloadEventSequence: 0, visitedUrls: new Set() };
+      tab.page = {
+        on: (_event, callback) => { tab.handler = callback; },
+        evaluate: async () => { throw new Error('page.evaluate: Permission denied to access property "constructor"'); },
+      };
+      return tab;
+    };
+
+    test('saves blob downloads through the browser download', async () => {
+      const tabState = blobTab();
+      attachDownloadListener(tabState, 'tab-1', () => {});
+      await tabState.handler({
+        suggestedFilename: () => 'boarding-pass.pdf',
+        url: () => 'blob:https://example.com/0f1e',
+        saveAs: async (filePath) => { await fs.writeFile(filePath, '%PDF-1.4 pass'); },
+        failure: async () => null,
+      });
+
+      const [record] = tabState.downloads;
+      expect(record).toMatchObject({ state: 'completed', failure: null, bytes: 13, mimeType: 'application/pdf' });
+      await expect(fs.readFile(record.filePath, 'utf8')).resolves.toBe('%PDF-1.4 pass');
+      await clearTabDownloads(tabState);
+    });
+
+    test('falls back to reading the blob in the page when the save fails', async () => {
+      const tabState = blobTab();
+      tabState.page.evaluate = async () => ({ dataBase64: Buffer.from('from page').toString('base64'), mimeType: 'text/plain' });
+      attachDownloadListener(tabState, 'tab-1', () => {});
+      await tabState.handler({
+        suggestedFilename: () => 'note.txt',
+        url: () => 'blob:https://example.com/9a8b',
+        saveAs: async () => { throw new Error('save unavailable'); },
+        failure: async () => null,
+      });
+
+      const [record] = tabState.downloads;
+      expect(record).toMatchObject({ state: 'completed', bytes: 9, mimeType: 'text/plain' });
+      await expect(fs.readFile(record.filePath, 'utf8')).resolves.toBe('from page');
+      await clearTabDownloads(tabState);
+    });
+  });
+
   describe('download failure cleanup', () => {
     test('removes persisted artifact when download reports failure', async () => {
       let handler;
