@@ -242,7 +242,7 @@ Camofox has two front doors: the HTTP API and the agent tool interface (an MCP s
   3. Add contract cases in `tests/unit/mcp-contracts.test.js` and bump the tool count.
   4. Update the tool list in `scripts/test-mcp.mjs` (smoke test) and `README.md`.
 - **The parity gate**: `tests/unit/mcpHttpParity.test.js` fails if any `openapi.json` route is not either (a) reachable by a tool, or (b) explicitly allowlisted. The allowlist has two buckets: `INFRA_HTTP_ONLY` (health, metrics, start/stop, session admin, traces, download streaming, deprecated aliases -- not agent tools) and `TOOL_BACKLOG_HTTP_ONLY` (browser actions still missing a tool). **The backlog is currently empty and must stay that way** -- a genuinely non-tool route goes in `INFRA_HTTP_ONLY` with a reason; a tool-like route gets a tool. Do not grow the backlog.
-- **Keep tool schemas matching the real route**, not the OpenAPI doc if the two disagree (e.g. `/tabs/:tabId/wait` accepts `timeout`/`waitForNetwork`/`dismissConsent`). Verify against the handler in `server.js`.
+- **Keep tool schemas matching the real route**, not the OpenAPI doc if the two disagree (e.g. `/tabs/:tabId/wait` accepts `selector`/`state`/`timeout`/`waitForNetwork`/`dismissConsent`). Verify against the handler in `server.js`.
 - After changes, run: `node scripts/test-mcp.mjs` (stdio smoke test) and `NODE_OPTIONS='--experimental-vm-modules' npx jest tests/unit/mcp-contracts.test.js tests/unit/mcpHttpParity.test.js`.
 
 ## Telemetry

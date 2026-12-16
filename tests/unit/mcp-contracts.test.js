@@ -166,6 +166,7 @@ describe('buildRequest', () => {
     ['camofox_select', { tabId: 't1', ref: 'e1', option: 'US' }, { method: 'POST', path: '/tabs/t1/select', auth: 'accessKey', kind: 'json' }],
     ['camofox_viewport', { tabId: 't1', width: 800, height: 600 }, { method: 'POST', path: '/tabs/t1/viewport', auth: 'accessKey', kind: 'json' }],
     ['camofox_wait', { tabId: 't1', timeout: 5000 }, { method: 'POST', path: '/tabs/t1/wait', auth: 'accessKey', kind: 'json' }],
+    ['camofox_wait', { tabId: 't1', selector: '#x', state: 'attached' }, { method: 'POST', path: '/tabs/t1/wait', auth: 'accessKey', kind: 'json' }],
     ['camofox_extract', { tabId: 't1', schema: { type: 'object' } }, { method: 'POST', path: '/tabs/t1/extract', auth: 'accessKey', kind: 'json' }],
     ['camofox_links', { tabId: 't1' }, { method: 'GET', path: '/tabs/t1/links?userId=u1', auth: 'accessKey', kind: 'json' }],
     ['camofox_links', { tabId: 't1', limit: 10, offset: 20 }, { method: 'GET', path: '/tabs/t1/links?userId=u1&limit=10&offset=20', auth: 'accessKey', kind: 'json' }],
@@ -189,6 +190,11 @@ describe('buildRequest', () => {
     const spec = buildRequest('camofox_type', { tabId: 't1', ref: 'e2', text: 'hi', pressEnter: true }, CTX);
     expect(spec.body).toEqual({ ref: 'e2', text: 'hi', pressEnter: true, userId: 'u1' });
     expect(spec.body.tabId).toBeUndefined();
+  });
+
+  test('wait forwards selector/state/timeout + userId in body', () => {
+    const spec = buildRequest('camofox_wait', { tabId: 't1', selector: '#x', state: 'attached', timeout: 5000 }, CTX);
+    expect(spec.body).toEqual({ selector: '#x', state: 'attached', timeout: 5000, userId: 'u1' });
   });
 
   test('upload forwards path/ref/selector/timeout + userId in body', () => {

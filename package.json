@@ -177,7 +177,7 @@
       },
       {
         "name": "camofox_wait",
-        "description": "Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog"
+        "description": "Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog. With selector, wait until a matching element reaches state instead, and fail with selector_timeout if it does not."
       },
       {
         "name": "camofox_extract",

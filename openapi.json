@@ -1163,7 +1163,8 @@
         "tags": [
           "Interaction"
         ],
-        "summary": "Wait for a selector or timeout",
+        "summary": "Wait for a selector or for the page to settle",
+        "description": "Without `selector`, waits for the page to settle (load, optional network idle) and\nanswers 200 even if it is not fully ready (`ready: false`). With `selector`, waits\nuntil an element matching it reaches `state` and answers 408 if it does not within\n`timeout`; the tab is kept.\n",
         "parameters": [
           {
             "name": "tabId",
@@ -1188,11 +1189,31 @@
                     "type": "string"
                   },
                   "selector": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "CSS (or Playwright) selector to wait for."
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "visible",
+                      "attached",
+                      "hidden",
+                      "detached"
+                    ],
+                    "default": "visible",
+                    "description": "State the selector must reach. Only used with `selector`."
                   },
                   "timeout": {
                     "type": "integer",
-                    "description": "Max wait in ms."
+                    "description": "Max wait in ms (default 10000)."
+                  },
+                  "waitForNetwork": {
+                    "type": "boolean",
+                    "description": "Without `selector`, also wait for network idle (default true)."
+                  },
+                  "dismissConsent": {
+                    "type": "boolean",
+                    "description": "Try to dismiss a cookie/consent dialog first (default false)."
                   }
                 }
               }
@@ -1209,14 +1230,37 @@
                   "properties": {
                     "ok": {
                       "type": "boolean"
+                    },
+                    "ready": {
+                      "type": "boolean"
                     }
                   }
                 }
               }
             }
           },
+          "400": {
+            "description": "Invalid selector, state or timeout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Tab not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The selector did not reach the requested state in time (code selector_timeout). The tab is kept.",
             "content": {
               "application/json": {
                 "schema": {
