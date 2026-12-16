@@ -4651,7 +4651,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  * /tabs/{tabId}/wait:
  *   post:
  *     tags: [Interaction]
- *     summary: Wait for a selector or timeout
+ *     summary: Wait for a selector or for the page to settle
+ *     description: |
+ *       Without `selector`, waits for the page to settle (load, optional network idle) and
+ *       answers 200 even if it is not fully ready (`ready: false`). With `selector`, waits
+ *       until an element matching it reaches `state` and answers 408 if it does not within
+ *       `timeout`; the tab is kept.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4670,9 +4675,21 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *                 type: string
  *               selector:
  *                 type: string
+ *                 description: CSS (or Playwright) selector to wait for.
+ *               state:
+ *                 type: string
+ *                 enum: [visible, attached, hidden, detached]
+ *                 default: visible
+ *                 description: State the selector must reach. Only used with `selector`.
  *               timeout:
  *                 type: integer
- *                 description: Max wait in ms.
+ *                 description: Max wait in ms (default 10000).
+ *               waitForNetwork:
+ *                 type: boolean
+ *                 description: Without `selector`, also wait for network idle (default true).
+ *               dismissConsent:
+ *                 type: boolean
+ *                 description: Try to dismiss a cookie/consent dialog first (default false).
  *     responses:
  *       200:
  *         description: Wait completed.
@@ -4683,6 +4700,20 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *               properties:
  *                 ok:
  *                   type: boolean
+ *                 ready:
+ *                   type: boolean
+ *       400:
+ *         description: Invalid selector, state or timeout.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       408:
+ *         description: The selector did not reach the requested state in time (code selector_timeout). The tab is kept.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       404:
  *         description: Tab not found.
  *         content:
@@ -4690,18 +4721,59 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
+const WAIT_SELECTOR_STATES = new Set(['visible', 'attached', 'hidden', 'detached']);
+
 app.post('/tabs/:tabId/wait', async (req, res) => {
   try {
-    const { userId, timeout = 10000, waitForNetwork = true, dismissConsent = false } = req.body;
+    const { userId, waitForNetwork = true, dismissConsent = false, state = 'visible' } = req.body;
+    const timeout = req.body.timeout ?? 10000;
+    // An empty or null selector means "no selector", as it did before selectors were honoured.
+    const selector = req.body.selector == null || req.body.selector === '' ? undefined : req.body.selector;
+    if (selector !== undefined) {
+      if (typeof selector !== 'string' || !selector.trim()) {
+        return res.status(400).json({ error: 'selector must be a non-empty string' });
+      }
+      if (!WAIT_SELECTOR_STATES.has(state)) {
+        return res.status(400).json({ error: `state must be one of: ${[...WAIT_SELECTOR_STATES].join(', ')}` });
+      }
+      // Playwright treats 0 as "no timeout": never let a request hang forever.
+      if (!Number.isFinite(timeout) || timeout <= 0) {
+        return res.status(400).json({ error: 'timeout must be a positive number of milliseconds' });
+      }
+    }
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
     session.lastAccess = Date.now();
     
     const { tabState } = found;
-    const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
-    
-    res.json({ ok: true, ready });
+    if (selector === undefined) {
+      const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
+      return res.json({ ok: true, ready });
+    }
+
+    const deadline = Date.now() + timeout;
+    if (dismissConsent) {
+      // Only the consent step: no network/hydration wait, so the selector keeps its budget.
+      await waitForPageReady(tabState.page, {
+        timeout, waitForNetwork: false, waitForHydration: false, settleMs: 0, dismissConsent,
+      });
+    }
+    try {
+      await tabState.page.waitForSelector(selector, { state, timeout: Math.max(1, deadline - Date.now()) });
+    } catch (err) {
+      // A selector that never shows up is the caller's answer, not a stuck tab:
+      // answer here so handleRouteError does not count it towards auto-destroy.
+      if (isTimeoutError(err)) {
+        return res.status(408).json({
+          ok: false,
+          error: `Selector ${JSON.stringify(selector)} did not become ${state} within ${timeout}ms`,
+          code: 'selector_timeout', selector, state, timeout, retryable: true, tabKept: true,
+        });
+      }
+      throw err; // invalid selector -> handleRouteError answers 400 invalid_selector
+    }
+    res.json({ ok: true, ready: true, selector, state });
   } catch (err) {
     log('error', 'wait failed', { reqId: req.reqId, error: err.message });
     handleRouteError(err, req, res);

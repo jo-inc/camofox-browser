@@ -469,11 +469,13 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_wait',
     description:
-      'Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog.',
+      'Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog. With selector, wait until a matching element reaches state instead, and fail with selector_timeout if it does not.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
+        selector: { type: 'string', description: 'CSS selector to wait for (optional)' },
+        state: { type: 'string', enum: ['visible', 'attached', 'hidden', 'detached'], description: 'State the selector must reach (default visible)' },
         timeout: { type: 'number', description: 'Maximum milliseconds to wait (default 10000)' },
         waitForNetwork: { type: 'boolean', description: 'Wait for network idle (default true)' },
         dismissConsent: { type: 'boolean', description: 'Attempt to dismiss a cookie/consent dialog (default false)' },

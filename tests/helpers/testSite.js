@@ -421,6 +421,25 @@ function createTestApp() {
     `);
   });
 
+  // Element that appears late, plus one that is present but hidden (wait selector tests)
+  app.get('/late-element', (req, res) => {
+    const delay = Number(req.query.delay) || 1500;
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Late Element</title></head>
+      <body>
+        <h1>Late element</h1>
+        <div id="hidden-box" style="display:none">Hidden</div>
+        <script>setTimeout(() => {
+          const el = document.createElement('div');
+          el.id = 'late';
+          el.textContent = 'Arrived';
+          document.body.appendChild(el);
+        }, ${delay});</script>
+      </body></html>
+    `);
+  });
+
   // Page with scrollable content
   app.get('/scroll', (req, res) => {
     const items = Array.from({ length: 100 }, (_, i) => `<p id="item${i}">Item ${i}</p>`).join('\n');
