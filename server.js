@@ -679,6 +679,7 @@ const PAGE_FORCE_CLOSE_TIMEOUT_MS = 1000;
 // awaits any in-flight teardown for a user, so an unbounded close could wedge
 // every future request for that user. 10s comfortably exceeds a healthy close.
 const CONTEXT_CLOSE_TIMEOUT_MS = 10000;
+const SESSION_DESTROYING_TIMEOUT_MS = 35000;
 const NAVIGATE_TIMEOUT_MS = CONFIG.navigateTimeoutMs;
 const BUILDREFS_TIMEOUT_MS = CONFIG.buildrefsTimeoutMs;
 const NATIVE_MEM_RESTART_THRESHOLD_MB = CONFIG.nativeMemRestartThresholdMb;
@@ -1546,10 +1547,20 @@ async function closeSessionImpl(userId, session, {
     await clearSessionDownloads(session).catch(() => {});
   }
 
-  await pluginEvents.emitAsync('session:destroying', { userId: key, reason });
+  await withTimeout(
+    pluginEvents.emitAsync('session:destroying', { userId: key, reason }),
+    SESSION_DESTROYING_TIMEOUT_MS,
+    'session destroying'
+  ).catch((err) => {
+    log('warn', 'session:destroying hooks did not settle', { userId: key, reason, error: err.message });
+  });
   if (session.tracePath) {
     try {
-      await session.context.tracing.stop({ path: session.tracePath });
+      await withTimeout(
+        session.context.tracing.stop({ path: session.tracePath }),
+        CONTEXT_CLOSE_TIMEOUT_MS,
+        'tracing stop'
+      );
       log('info', 'tracing saved', { userId: key, path: session.tracePath });
     } catch (err) {
       log('warn', 'tracing.stop failed', { userId: key, error: err.message });
