@@ -137,4 +137,54 @@ describe('persistStorageState timeout and teardown recovery (#15584)', () => {
     const saved = JSON.parse(await fs.readFile(storageStatePath, 'utf8'));
     expect(saved.cookies).toEqual([{ name: 'ok', value: '1' }]);
   });
+
+  test('late-settling session:destroying does not evict a replacement session', async () => {
+    const events = createPluginEvents();
+    const app = { delete: jest.fn() };
+    const ctx = {
+      events,
+      config: { profileDir: tmpDir, cookiesDir: '' },
+      log: jest.fn(),
+      auth: () => (_req, _res, next) => next(),
+      normalizeUserId: (id) => String(id),
+      destroySession: jest.fn(async () => true),
+    };
+
+    await registerPersistencePlugin(app, ctx, { profileDir: tmpDir, checkpointTimeoutMs: 500 });
+
+    let finishOldCheckpoint;
+    const oldContext = {
+      storageState: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            finishOldCheckpoint = resolve;
+          })
+      ),
+    };
+    const replacementContext = {
+      storageState: jest.fn(async ({ path: targetPath }) => {
+        await fs.writeFile(
+          targetPath,
+          JSON.stringify({ cookies: [{ name: 'replacement', value: '1' }], origins: [] })
+        );
+      }),
+    };
+
+    await events.emitAsync('session:created', { userId: 'u2', context: oldContext });
+    const destroyingOld = events.emitAsync('session:destroying', { userId: 'u2', reason: 'idle_timeout' });
+
+    // Simulate outer teardown timing out and creating a replacement session while old checkpoint finishes.
+    await events.emitAsync('session:destroyed', { userId: 'u2', reason: 'idle_timeout' });
+    await events.emitAsync('session:created', { userId: 'u2', context: replacementContext });
+
+    finishOldCheckpoint();
+    await destroyingOld;
+
+    // The replacement session must still be tracked and checkpointed on its own teardown.
+    await events.emitAsync('session:destroying', { userId: 'u2', reason: 'manual_close' });
+    expect(replacementContext.storageState).toHaveBeenCalledTimes(1);
+    const { storageStatePath } = getUserPersistencePaths(tmpDir, 'u2');
+    const saved = JSON.parse(await fs.readFile(storageStatePath, 'utf8'));
+    expect(saved.cookies).toEqual([{ name: 'replacement', value: '1' }]);
+  });
 });

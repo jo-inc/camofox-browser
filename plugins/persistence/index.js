@@ -166,7 +166,9 @@ export async function register(app, ctx, pluginConfig = {}) {
       if (reason !== 'storage_reset') {
         await checkpoint(userId, context, reason).catch(() => {});
       }
-      activeSessions.delete(userId);
+      if (activeSessions.get(userId) === context) {
+        activeSessions.delete(userId);
+      }
     }
   });
 
