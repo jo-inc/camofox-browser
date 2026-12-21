@@ -668,6 +668,7 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `BROWSER_IDLE_TIMEOUT_MS` | Kill browser when idle (0 = never) | `300000` (5min) |
 | `CAMOFOX_INTERACTIVE` | Interactive browser mode: `desktop` opens a real local Camoufox window; `off` keeps normal headless behavior | `off` |
 | `HANDLER_TIMEOUT_MS` | Max time for any handler | `30000` (30s) |
+| `NAVIGATE_TIMEOUT_MS` | Max time to load a page, for `POST /tabs` with a `url` and for navigation. Raise it for slow, heavy pages; a page that does not load in time returns a retryable `504` (`tab_create_timeout`). | `30000` (30s) |
 | `CAMOFOX_SHUTDOWN_TIMEOUT_MS` | Maximum time graceful shutdown waits for persistence checkpoints and browser/session cleanup before forcing exit. Must be a positive integer. | `45000` (45s) |
 | `MAX_CONCURRENT_PER_USER` | Concurrent request cap per user | `3` |
 | `MAX_OLD_SPACE_SIZE` | Node.js V8 JavaScript-heap limit (MB), passed to `node --max-old-space-size`. Raise it (e.g. `256`/`512`) if the Node process hits heap-allocation errors under heavy load. Note: this caps only the JS heap -- it does **not** bound the Camoufox/Firefox process tree or large external buffers (screenshots, download artifacts), which are the usual drivers of native-memory growth. For those, see `BROWSER_RSS_RESTART_THRESHOLD_MB` and `NATIVE_MEM_RESTART_THRESHOLD_MB`. | `128` |

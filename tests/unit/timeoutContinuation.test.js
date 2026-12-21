@@ -33,7 +33,7 @@ describe('timed-out tab operations', () => {
     const createRoute = source.slice(source.indexOf("app.post('/tabs', async (req, res) => {"), source.indexOf('// Navigate', source.indexOf("app.post('/tabs', async (req, res) => {")));
 
     expect(source).toContain('function tabCreateRequestTimeoutMs()');
-    expect(source).toContain('return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000);');
+    expect(source).toContain('return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000, NAVIGATE_TIMEOUT_MS + 5000);');
     // The build work runs under the base tab-create deadline (it may be extended
     // once for an in-flight cold build; see tabCreateWarming.test.js).
     expect(createRoute).toContain("withTimeout(tabCreateWork, tabCreateRequestTimeoutMs(), 'tab create')");

@@ -642,13 +642,31 @@
             }
           },
           "503": {
-            "description": "The browser is still cold-starting (coalesced context build warming up) and the route deadline fired before it finished. Retriable — honor the Retry-After header. Also returned for memory-cap and Fly admission bounces.",
+            "description": "The browser is still cold-starting (coalesced context build warming up) and the route deadline fired before it finished (code tab_create_warming). Retriable — honor the Retry-After header. Also returned for memory-cap and Fly admission bounces.",
             "headers": {
               "Retry-After": {
                 "schema": {
                   "type": "integer"
                 },
                 "description": "Seconds to wait before retrying (present for the warming-up case)."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The browser is ready but the requested url did not load in time (code tab_create_timeout). No tab is kept. Retriable — honor the Retry-After header; raise NAVIGATE_TIMEOUT_MS for slow, heavy pages.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds to wait before retrying."
               }
             },
             "content": {
