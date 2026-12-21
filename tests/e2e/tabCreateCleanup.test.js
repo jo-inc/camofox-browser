@@ -42,13 +42,16 @@ describe('Tab create cleanup', () => {
     try {
       const { tabId: sentinel } = await client.createTab(`${testSiteUrl}/pageA`);
 
-      // The route deadline (30 s by default) fires before the navigation's own
-      // 30 s timeout. The route can't tell a slow-but-finishing cold build from a
-      // stuck navigation, so after its one bounded extension it returns a
-      // retriable 503 (tab_create_warming) rather than a terminal 500 — see the
-      // #15183 cold-start contract. The point of THIS test is that no tab leaks.
-      await expect(createTabRequest(client, `${testSiteUrl}/slow-navigation`, { timeout: 45000 }))
-        .rejects.toMatchObject({ status: 503, data: { code: 'tab_create_warming', retryable: true } });
+      // The browser is already up (the sentinel tab opened), so a page that never
+      // finishes loading is a navigation timeout, not a cold start: the client
+      // gets a retriable 504 with its own code, never "Browser is warming up".
+      const err = await createTabRequest(client, `${testSiteUrl}/slow-navigation`, { timeout: 60000 })
+        .then(() => null, e => e);
+      expect(err).toMatchObject({
+        status: 504,
+        data: { code: 'tab_create_timeout', retryable: true, recovery: 'retry' },
+      });
+      expect(err.data.error).not.toMatch(/warming/i);
 
       expect(await listTabIds(client)).toEqual([sentinel]);
 
