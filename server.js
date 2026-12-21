@@ -795,9 +795,11 @@ function navigationRequestTimeoutMs() {
 
 // A tab creation can make one bounded new-page attempt, rebuild the browser
 // session, then make one more. Keep the route deadline outside that recovery
-// budget so a healthy replacement session can return its tab.
+// budget so a healthy replacement session can return its tab, and outside the
+// initial navigation's own NAVIGATE_TIMEOUT_MS so heavy pages can be given more
+// time with that one setting.
 function tabCreateRequestTimeoutMs() {
-  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000);
+  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000, NAVIGATE_TIMEOUT_MS + 5000);
 }
 
 // One-time extra budget granted to the first POST /tabs after an idle shutdown
@@ -3550,13 +3552,28 @@ app.post('/pressure/cleanup', async (req, res) => {
  *       503:
  *         description: >-
  *           The browser is still cold-starting (coalesced context build warming up)
- *           and the route deadline fired before it finished. Retriable — honor the
- *           Retry-After header. Also returned for memory-cap and Fly admission bounces.
+ *           and the route deadline fired before it finished (code tab_create_warming).
+ *           Retriable — honor the Retry-After header. Also returned for memory-cap and
+ *           Fly admission bounces.
  *         headers:
  *           Retry-After:
  *             schema:
  *               type: integer
  *             description: Seconds to wait before retrying (present for the warming-up case).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       504:
+ *         description: >-
+ *           The browser is ready but the requested url did not load in time (code
+ *           tab_create_timeout). No tab is kept. Retriable — honor the Retry-After
+ *           header; raise NAVIGATE_TIMEOUT_MS for slow, heavy pages.
+ *         headers:
+ *           Retry-After:
+ *             schema:
+ *               type: integer
+ *             description: Seconds to wait before retrying.
  *         content:
  *           application/json:
  *             schema:
@@ -3569,6 +3586,10 @@ app.post('/tabs', async (req, res) => {
   // completed after abandonment attempts its own cleanup.
   let createdTabId = null;
   let abandoned = false;
+  // What the route is waiting on: 'session' and 'page' mean the browser is not
+  // ready yet (cold start, context build, page recovery); 'navigate' means the
+  // browser is up and the requested page is slow to load.
+  let phase = 'session';
   const discardCreatedTab = async () => {
     if (!createdTabId) return;
     const session = sessions.get(normalizeUserId(req.body.userId));
@@ -3627,6 +3648,7 @@ app.post('/tabs', async (req, res) => {
         }
       }
       
+      phase = 'page';
       const createdPage = await createPageWithRecoveryForUser(userId, session, { trace: !!trace });
       session = createdPage.session;
       let page = createdPage.page;
@@ -3651,8 +3673,9 @@ app.post('/tabs', async (req, res) => {
         const urlErr = validateUrl(url);
         if (urlErr) throw Object.assign(new Error(urlErr), { statusCode: 400 });
         tabState.lastRequestedUrl = url;
+        phase = 'navigate';
         try {
-          const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url));
+          const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url, { timeout: NAVIGATE_TIMEOUT_MS }));
           tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
           recordNavSuccess(userId);
         } catch (navErr) {
@@ -3684,7 +3707,7 @@ app.post('/tabs', async (req, res) => {
               await discardCreatedTab();
               throw new Error('tab create abandoned after the route deadline');
             }
-            const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(retryPage, url));
+            const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(retryPage, url, { timeout: NAVIGATE_TIMEOUT_MS }));
             tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
             recordNavSuccess(userId);
           } else {
@@ -3729,8 +3752,9 @@ app.post('/tabs', async (req, res) => {
       // tabCreateWork promise (never a new build), so coalescing is untouched and
       // we cannot double-build. We extend at most ONCE; if no build is in flight
       // (a genuinely stuck navigation), or the extended deadline is also
-      // exceeded, the error propagates to the catch below and Part A turns the
-      // tab-create deadline timeout into a retriable 503.
+      // exceeded, the error propagates to the catch below: a slow navigation
+      // becomes a retriable 504 (tab_create_timeout), anything earlier a
+      // retriable 503 (tab_create_warming, Part A).
       if (isTabCreateDeadlineTimeout(deadlineErr) && sessionCreations.has(tabCreateKey)) {
         log('info', 'tab create deadline extended: cold build in flight', {
           reqId: req.reqId, userId: tabCreateKey, extensionMs: TAB_CREATE_BUILD_EXTENSION_MS,
@@ -3743,7 +3767,7 @@ app.post('/tabs', async (req, res) => {
 
     res.json(result);
   } catch (err) {
-    log('error', 'tab create failed', { reqId: req.reqId, error: err.message });
+    log('error', 'tab create failed', { reqId: req.reqId, phase, error: err.message });
     abandoned = true;
     try {
       await discardCreatedTab();
@@ -3755,8 +3779,19 @@ app.post('/tabs', async (req, res) => {
     // memory_cap_reached.
     const mem = isTimeoutError(err) && err.code !== 'new_page_timeout' ? cgroupMemory() : null;
     if (mem?.nearCap) return memoryCapResponse(res, mem);
-    // PART A — the tab-create route deadline fired on a cold start that is still
-    // warming up (and, per Part B, already got its one extension). The build is
+    // The browser is up and the requested page did not load in time (the route
+    // deadline or the navigation's own timeout): a slow site, not a cold start.
+    if (phase === 'navigate' && isTimeoutError(err) && err.code !== 'new_page_timeout') {
+      res.set('Retry-After', '5');
+      return res.status(504).json({
+        error: 'The page took too long to load, retry shortly',
+        code: 'tab_create_timeout',
+        retryable: true,
+        recovery: 'retry',
+      });
+    }
+    // PART A — the tab-create route deadline fired before the page was opened:
+    // a cold start that is still warming up (and, per Part B, already got its one extension). The build is
     // coalesced and typically completes microseconds later, so a generic 500
     // would be a lie: the work is succeeding. Return a retriable 503 that clients
     // can detect by field, not prose. This sits AFTER the near-cap bounce so the

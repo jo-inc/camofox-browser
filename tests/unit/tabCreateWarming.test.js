@@ -49,6 +49,34 @@ describe('POST /tabs cold-start deadline handling', () => {
     });
   });
 
+  describe('slow navigation is not reported as warming up', () => {
+    test('a timeout while loading the url returns a retriable 504 tab_create_timeout', () => {
+      const block = createRoute.slice(createRoute.indexOf("if (phase === 'navigate' && isTimeoutError(err)"));
+      const body = block.slice(0, block.indexOf('});') + 3);
+      expect(body).toContain('return res.status(504).json({');
+      expect(body).toContain("code: 'tab_create_timeout'");
+      expect(body).toContain('retryable: true');
+      expect(body).not.toMatch(/warming/i);
+    });
+
+    test('the navigation check runs before the warming-up 503', () => {
+      const navIdx = createRoute.indexOf("if (phase === 'navigate' && isTimeoutError(err)");
+      const warmingIdx = createRoute.indexOf('if (isTabCreateDeadlineTimeout(err)) {');
+      expect(navIdx).toBeGreaterThan(-1);
+      expect(navIdx).toBeLessThan(warmingIdx);
+    });
+
+    test('the phase moves to navigate only right before the url is loaded', () => {
+      const navStart = createRoute.indexOf("phase = 'navigate';");
+      expect(navStart).toBeGreaterThan(createRoute.indexOf("phase = 'page';"));
+      expect(createRoute.indexOf("navigatePage(page, url, { timeout: NAVIGATE_TIMEOUT_MS })")).toBeGreaterThan(navStart);
+    });
+
+    test('the route deadline leaves room for NAVIGATE_TIMEOUT_MS', () => {
+      expect(source).toMatch(/function tabCreateRequestTimeoutMs\(\) \{\n\s+return Math\.max\([^\n]*NAVIGATE_TIMEOUT_MS \+ 5000\)/);
+    });
+  });
+
   describe('Part A — precedence is preserved', () => {
     test('the near-cap memory bounce still wins over the warming-up 503', () => {
       const nearCapIdx = createRoute.indexOf('if (mem?.nearCap) return memoryCapResponse(res, mem);');
@@ -145,6 +173,8 @@ describe('POST /tabs cold-start deadline handling', () => {
       expect(post).toBeTruthy();
       expect(post.responses['503']).toBeTruthy();
       expect(post.responses['503'].headers?.['Retry-After']).toBeTruthy();
+      expect(post.responses['504']).toBeTruthy();
+      expect(post.responses['504'].headers?.['Retry-After']).toBeTruthy();
     });
   });
 });
