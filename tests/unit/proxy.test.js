@@ -119,14 +119,21 @@ describe('proxylaneProvider', () => {
       sessionId: 'ctx-2',
       sessionDurationMinutes: 10,
     })).toBe('acct01_c_DE_city_New-Yorkfoobar_s_ctx2_ttl_600s');
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'ch',
+      city: 'Biel/Bienne–East `St. John‘s`',
+      sessionId: 'ctx-4',
+    })).toBe("acct01_c_CH_city_Biel-Bienne-East-'St.-John's'_s_ctx4");
     expect(proxylaneProvider.buildSessionUsername('user_s_01_c_US', {
       country: 'gb',
       sessionId: 'ctx-3',
     })).toBe('user_s_01_c_GB_s_ctx3');
   });
 
-  test('omits zip without a valid 2-letter country and omits ttl without a session', () => {
+  test('omits sub-country fields (region, city, zip) without a valid 2-letter country and omits ttl without a session', () => {
     expect(proxylaneProvider.buildSessionUsername('acct01', {
+      state: '1906',
+      city: 'Chicago',
       zip: '10001',
       sessionDurationMinutes: 15,
     })).toBe('acct01');
