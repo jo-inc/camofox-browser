@@ -4,6 +4,7 @@ import {
   buildDecodoBackconnectUsername,
   buildProxyUrl,
   decodoProvider,
+  proxylaneProvider,
   genericBackconnectProvider,
   getProvider,
   registerProvider,
@@ -77,6 +78,91 @@ describe('decodoProvider', () => {
   });
 });
 
+describe('proxylaneProvider', () => {
+  test('builds sticky residential username with uppercase country, hyphenated city, zip, and seconds ttl', () => {
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'us',
+      state: 'California',
+      city: 'Los Angeles',
+      zip: '90001',
+      sessionId: 'browser-abc123',
+      sessionDurationMinutes: 10,
+    })).toBe('acct01_c_US_city_Los-Angeles_zip_90001_s_browserabc123_ttl_600s');
+  });
+
+  test('includes numeric gateway region code, parses string duration, clamps up to 72h, and omits ttl when <= 0', () => {
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'US',
+      state: '12',
+      sessionId: 'ctx-1',
+      sessionDurationMinutes: 5000,
+    })).toBe('acct01_c_US_sd_12_s_ctx1_ttl_72h');
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'us',
+      sessionId: 'ctx-1',
+      sessionDurationMinutes: '10',
+    })).toBe('acct01_c_US_s_ctx1_ttl_600s');
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      sessionId: 'ctx-1',
+      sessionDurationMinutes: 0,
+    })).toBe('acct01_s_ctx1');
+  });
+
+  test('normalizes dashboard-pasted suffixes without duplicating _c_ or _s_ and sanitizes unsafe city characters', () => {
+    expect(proxylaneProvider.buildSessionUsername('acct01_c_US_city_Chicago_os_macos_s_session1_rotm_2', {
+      sessionId: 'ctx-2',
+      sessionDurationMinutes: 10,
+    })).toBe('acct01_c_US_city_Chicago_os_macos_s_ctx2_ttl_600s_rotm_2');
+    expect(proxylaneProvider.buildSessionUsername('acct01_c_US_s_session1', {
+      country: 'de',
+      city: 'New York?foo#bar',
+      sessionId: 'ctx-2',
+      sessionDurationMinutes: 10,
+    })).toBe('acct01_c_DE_city_New-Yorkfoobar_s_ctx2_ttl_600s');
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'ch',
+      city: 'Biel/Bienne–East `St. John‘s`',
+      sessionId: 'ctx-4',
+    })).toBe("acct01_c_CH_city_Biel-Bienne-East-'St.-John's'_s_ctx4");
+    expect(proxylaneProvider.buildSessionUsername('user_s_01_c_US', {
+      country: 'gb',
+      sessionId: 'ctx-3',
+    })).toBe('user_s_01_c_GB_s_ctx3');
+  });
+
+  test('omits sub-country fields (region, city, zip) without a valid 2-letter country and omits ttl without a session', () => {
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      state: '1906',
+      city: 'Chicago',
+      zip: '10001',
+      sessionDurationMinutes: 15,
+    })).toBe('acct01');
+    expect(proxylaneProvider.buildSessionUsername('acct01', {
+      country: 'de',
+      sessionDurationMinutes: 15,
+    })).toBe('acct01_c_DE');
+  });
+
+  test('bounds sessionId to 64 alphanumeric chars and returns empty without base username', () => {
+    const longId = `browser-${'x'.repeat(80)}`;
+    expect(proxylaneProvider.buildSessionUsername(' acct01 ', {
+      sessionId: longId,
+    })).toBe(`acct01_s_browser${'x'.repeat(57)}`);
+    expect(proxylaneProvider.buildSessionUsername('', { sessionId: 's1' })).toBe('');
+  });
+
+  test('declares capabilities and builds encoded proxy URL', () => {
+    expect(proxylaneProvider.canRotateSessions).toBe(true);
+    expect(proxylaneProvider.launchRetries).toBe(5);
+    expect(proxylaneProvider.launchTimeoutMs).toBe(120000);
+    expect(proxylaneProvider.name).toBe('proxylane');
+    expect(proxylaneProvider.buildProxyUrl(
+      { username: 'acct01_c_US_s_ctx1' },
+      { protocol: 'socks5', password: 'p@ss', backconnectHost: 'us.gw.proxylane.dev', backconnectPort: 10000 },
+    )).toBe('socks5://acct01_c_US_s_ctx1:p%40ss@us.gw.proxylane.dev:10000');
+  });
+});
+
 describe('genericBackconnectProvider', () => {
   test('passes through username with session suffix', () => {
     expect(genericBackconnectProvider.buildSessionUsername('myuser', {
@@ -108,6 +194,7 @@ describe('buildDecodoBackconnectUsername (legacy alias)', () => {
 describe('getProvider / registerProvider', () => {
   test('returns built-in providers', () => {
     expect(getProvider('decodo')).toBe(decodoProvider);
+    expect(getProvider('proxylane')).toBe(proxylaneProvider);
     expect(getProvider('generic')).toBe(genericBackconnectProvider);
   });
 
