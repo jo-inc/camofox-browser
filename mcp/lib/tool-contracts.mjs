@@ -18,6 +18,7 @@
  *     `Authorization: Bearer <apiKey>` (or loopback + non-production).
  *
  * Each buildRequest() result declares `auth: 'accessKey' | 'apiKey' | 'none'`
+ * (plugin tool requests use `'plugin'`: the access key, else the API key)
  * and `responseKind: 'json' | 'snapshot' | 'image'` so the host's fetch layer
  * and response adapter stay declarative.
  */
@@ -35,7 +36,7 @@ import { readCookieFile } from './cookies.mjs';
  * @typedef {Object} RequestSpec
  * @property {string} method - HTTP method.
  * @property {string} path - Path (already includes query string when needed).
- * @property {'accessKey'|'apiKey'|'none'} auth
+ * @property {'accessKey'|'apiKey'|'plugin'|'none'} auth
  * @property {'json'|'snapshot'|'image'} responseKind
  * @property {object} [body] - JSON body.
  * @property {object} [meta] - Extra metadata for response shaping.
@@ -142,6 +143,13 @@ export const TOOL_DEFS = [
         ref: { type: 'string', description: 'Element ref from snapshot (e.g., e2)' },
         selector: { type: 'string', description: 'CSS selector (alternative to ref)' },
         text: { type: 'string', description: 'Text to type' },
+        mode: {
+          type: 'string',
+          enum: ['fill', 'keyboard'],
+          description:
+            'fill (default): set the value at once, needs ref or selector. keyboard: real key presses, one character at a time, for inputs that ignore fill (contenteditable, some framework inputs); ref/selector optional, types into the focused element if omitted',
+        },
+        delay: { type: 'number', minimum: 0, description: 'keyboard mode only: milliseconds between key presses (default 30)' },
         pressEnter: { type: 'boolean', description: 'Press Enter after typing' },
       },
       required: ['tabId', 'text'],
@@ -248,6 +256,12 @@ export const TOOL_DEFS = [
           type: 'number',
           description:
             'Evaluate deadline in ms (1000 to 900000, default 30000). Over 30000 the script runs as a server job and this call waits for it. On timeout the tab is kept.',
+        },
+        world: {
+          type: 'string',
+          enum: ['main', 'isolated'],
+          description:
+            "main (default): the page's own JavaScript world, where page globals and app state are visible. isolated: Camoufox's sandbox, which shares the DOM but cannot see page scripts or be seen by them.",
         },
       },
       required: ['tabId', 'expression'],
@@ -357,6 +371,12 @@ export const TOOL_DEFS = [
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
         script: { type: 'string', description: 'JavaScript source to run before each navigation' },
+        world: {
+          type: 'string',
+          enum: ['main', 'isolated'],
+          description:
+            "main (default): the page's own JavaScript world, so a fetch or XHR hook sees the page's requests. isolated: Camoufox's sandbox, invisible to the page.",
+        },
       },
       required: ['tabId', 'script'],
     },
@@ -469,11 +489,13 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_wait',
     description:
-      'Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog.',
+      'Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog. With selector, wait until a matching element reaches state instead, and fail with selector_timeout if it does not.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
+        selector: { type: 'string', description: 'CSS selector to wait for (optional)' },
+        state: { type: 'string', enum: ['visible', 'attached', 'hidden', 'detached'], description: 'State the selector must reach (default visible)' },
         timeout: { type: 'number', description: 'Maximum milliseconds to wait (default 10000)' },
         waitForNetwork: { type: 'boolean', description: 'Wait for network idle (default true)' },
         dismissConsent: { type: 'boolean', description: 'Attempt to dismiss a cookie/consent dialog (default false)' },
@@ -664,7 +686,7 @@ export function buildRequest(name, args, ctx) {
         path: `/tabs/${args.tabId}/evaluate`,
         auth: 'accessKey',
         responseKind: 'json',
-        body: { userId, expression: args.expression, ...(args.timeoutMs != null ? { timeoutMs: args.timeoutMs } : {}) },
+        body: { userId, expression: args.expression, ...(args.timeoutMs != null ? { timeoutMs: args.timeoutMs } : {}), ...(args.world != null ? { world: args.world } : {}) },
       };
     case 'camofox_activate':
       return {
@@ -724,7 +746,7 @@ export function buildRequest(name, args, ctx) {
         path: `/tabs/${args.tabId}/init-script`,
         auth: 'accessKey',
         responseKind: 'json',
-        body: { userId, script: args.script },
+        body: { userId, script: args.script, ...(args.world != null ? { world: args.world } : {}) },
       };
     case 'camofox_export_storage_state':
       return {
@@ -829,6 +851,13 @@ export function authHeaders(spec, config) {
     if (!config.accessKey) return {}; // server not gated — no header needed
     return { Authorization: `Bearer ${config.accessKey}` };
   }
+  if (spec.auth === 'plugin') {
+    // Plugin routes use ctx.auth() (requireAuth), which accepts either key.
+    // GET /plugins/tools has no route-level auth; the global gate wants the
+    // access key, which is sent first when the host has one.
+    const key = config.accessKey || config.apiKey;
+    return key ? { Authorization: `Bearer ${key}` } : {};
+  }
   if (spec.auth === 'apiKey') {
     // apiKey presence is enforced by buildCookieRequest(); here we only attach it.
     return { Authorization: `Bearer ${config.apiKey}` };
@@ -837,29 +866,72 @@ export function authHeaders(spec, config) {
 }
 
 /**
+ * A tab create that outlived the server's deadline while the browser, or a big
+ * saved profile's restore, was still warming up: 503 with
+ * `code: 'tab_create_warming'` and a Retry-After. The work goes on server-side,
+ * so the same request is retried for up to WARMING_RETRY_BUDGET_MS, and the
+ * agent gets the tab or a final error rather than a warming error to retry.
+ */
+const WARMING_CODE = 'tab_create_warming';
+const WARMING_RETRY_BUDGET_MS = 90000;
+const WARMING_RETRY_DEFAULT_MS = 5000;
+
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isWarming(status, text) {
+  if (status !== 503) return false;
+  try {
+    return JSON.parse(text)?.code === WARMING_CODE;
+  } catch {
+    return false;
+  }
+}
+
+/** Retry-After as milliseconds: delta-seconds or an HTTP date; the default when absent or unreadable. */
+function retryAfterMs(value, now) {
+  if (value == null || value === '') return WARMING_RETRY_DEFAULT_MS;
+  const trimmed = String(value).trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const at = Date.parse(trimmed);
+  return Number.isNaN(at) ? WARMING_RETRY_DEFAULT_MS : Math.max(0, at - now);
+}
+
+/**
  * Execute a request spec against a REST base URL. Shared by the MCP server and
  * the OpenClaw plugin so the wire-level behavior (auth headers, image decoding,
- * error formatting) is identical across hosts.
+ * error formatting, the warming retry) is identical across hosts.
  *
  * @param {string} baseUrl - REST server origin (e.g. http://localhost:9377).
  * @param {RequestSpec} spec
  * @param {{accessKey?: string, apiKey?: string}} config
+ * @param {{sleep?: (ms: number) => Promise<void>, now?: () => number, log?: (line: string) => void}} [io] -
+ *   Waits, clock and the one-line-per-retry log (stderr by default; stdout carries the MCP protocol).
  * @returns {Promise<unknown>} JSON value, or an image content block for image specs.
  * @throws {Error} on non-2xx, or when an image route returns non-image bytes.
  */
-export async function fetchSpec(baseUrl, spec, config) {
+export async function fetchSpec(baseUrl, spec, config, { sleep = realSleep, now = Date.now, log = (line) => console.error(line) } = {}) {
   const headers = {
     'Content-Type': 'application/json',
     ...authHeaders(spec, config),
   };
-  const res = await fetch(`${baseUrl}${spec.path}`, {
-    method: spec.method,
-    headers,
-    body: spec.body ? JSON.stringify(spec.body) : undefined,
-  });
-  if (!res.ok) {
+  const started = now();
+  let res;
+  for (let retries = 0; ; retries++) {
+    res = await fetch(`${baseUrl}${spec.path}`, {
+      method: spec.method,
+      headers,
+      body: spec.body ? JSON.stringify(spec.body) : undefined,
+    });
+    if (res.ok) break;
     const text = await res.text();
-    throw new Error(`${res.status}: ${text}`);
+    if (!isWarming(res.status, text)) throw new Error(`${res.status}: ${text}`);
+    const elapsed = now() - started;
+    const waitMs = retryAfterMs(res.headers.get('retry-after'), Date.now());
+    if (elapsed + waitMs > WARMING_RETRY_BUDGET_MS) {
+      throw new Error(`${res.status}: ${text} (still warming up after ${retries} retries over ${Math.round(elapsed / 1000)} s)`);
+    }
+    log(`[camofox] ${spec.method} ${spec.path.split('?')[0]}: 503 ${WARMING_CODE}, retry ${retries + 1} in ${Math.round(waitMs / 1000)} s (${Math.round(elapsed / 1000)} s of ${WARMING_RETRY_BUDGET_MS / 1000} s)`);
+    await sleep(waitMs);
   }
   if (spec.responseKind === 'image') {
     const contentType = res.headers.get('content-type') || '';
@@ -885,23 +957,39 @@ export async function fetchSpec(baseUrl, spec, config) {
  * @param {CallContext} ctx - { userId, sessionKey }.
  * @param {string} baseUrl - REST server origin.
  * @param {{apiKey?: string, accessKey?: string, cookiesDir: string}} config - server config.
+ * @param {object} [io] - fetchSpec's waits, clock and retry log.
  * @returns {Promise<{spec: RequestSpec, payload: unknown}>}
  */
-export async function runTool(name, args, ctx, baseUrl, config) {
-  const { userId, sessionKey, ...rest } = args;
-  // A profile is a signed-in identity, so a host reaches only the ones its operator listed.
-  if (userId && userId !== ctx.userId && !(config.allowedUserIds || []).includes(userId)) {
-    throw new Error(`userId "${userId}" is not in CAMOFOX_MCP_USER_IDS`);
-  }
-  ctx = { userId: userId || ctx.userId, sessionKey: sessionKey || ctx.sessionKey };
-  args = rest;
+export async function runTool(name, args, ctx, baseUrl, config, io) {
+  ({ args, ctx } = resolveCallContext(args, ctx, config));
   if (name === 'camofox_evaluate' && args.timeoutMs > 30000) return runEvaluateJob(args, ctx, baseUrl, config);
   const spec =
     name === 'camofox_import_cookies'
       ? await buildCookieRequest(args, ctx, config)
       : buildRequest(name, args, ctx);
-  const payload = await fetchSpec(baseUrl, spec, config);
+  const payload = await fetchSpec(baseUrl, spec, config, io);
   return { spec, payload };
+}
+
+/**
+ * Apply the per-call userId/sessionKey overrides: check the userId allowlist and
+ * strip both from the tool arguments.
+ *
+ * @param {Record<string, unknown>} args
+ * @param {CallContext} ctx
+ * @param {{allowedUserIds?: string[]}} config
+ * @returns {{args: Record<string, unknown>, ctx: CallContext}}
+ */
+export function resolveCallContext(args, ctx, config) {
+  const { userId, sessionKey, ...rest } = args;
+  // A profile is a signed-in identity, so a host reaches only the ones its operator listed.
+  if (userId && userId !== ctx.userId && !(config.allowedUserIds || []).includes(userId)) {
+    throw new Error(`userId "${userId}" is not in CAMOFOX_MCP_USER_IDS`);
+  }
+  return {
+    args: rest,
+    ctx: { userId: userId || ctx.userId, sessionKey: sessionKey || ctx.sessionKey },
+  };
 }
 
 /**

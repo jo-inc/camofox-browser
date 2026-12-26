@@ -1,20 +1,23 @@
-import { Camoufox, launchOptions } from 'camoufox-js';
-import { VirtualDisplay } from 'camoufox-js/dist/virtdisplay.js';
+import { Camoufox, launchOptions, VirtualDisplay } from 'camoufox';
 import { firefox } from 'playwright-core';
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
+import { log } from './lib/log.js';
 import { expandMacro } from './lib/macros.js';
 import { getSearchFallbacks } from './lib/search-fallbacks.js';
 import { hasGoogleOrganicResults } from './lib/google-serp.js';
+import { serpResultBlock, serpSnippet } from './lib/google-serp.js';
 import { loadConfig } from './lib/config.js';
 import { contextIdentityOptions, launchLocale } from './lib/browser-identity.js';
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
 import { createFlyHelpers } from './lib/fly.js';
-import { createPluginEvents, loadPlugins, typeEventPayload } from './lib/plugins.js';
+import { createPluginEvents, loadPlugins, typeEventPayload, createToolRegistry, pluginToolsHandler } from './lib/plugins.js';
+import { TOOL_NAMES } from './lib/mcp-tool-contracts.mjs';
 import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { createStorageStateExportHandler } from './lib/storage-state.js';
+import { newContextRestoringStorage } from './lib/storage-restore.js';
 import { MIN_USABLE_POPUP, POPUP_RESIZE_TARGET, shouldResizePopup } from './lib/popup-sizing.js';
 import { windowSnapshot } from './lib/snapshot.js';
 import { extractPageStructure, extractTableRows, attachStructureRefs } from './lib/page-structure.js';
@@ -29,8 +32,8 @@ import {
   captureFetchedResource,
   MAX_FETCHED_RESOURCE_BYTES,
   getDownloadsList,
-  readDownloadContent,
-  sanitizeFilename,
+  openDownloadContent,
+  sendDownloadContent,
 } from './lib/downloads.js';
 import { extractPageImages } from './lib/images.js';
 import { extractDeterministic, validateSchema as validateExtractSchema } from './lib/extract.js';
@@ -47,7 +50,7 @@ import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { coalesceInflight } from './lib/inflight.js';
 import { INTERACTIVE_ROLES } from './lib/interactive-roles.js';
-import { SKIP_PATTERNS, normalizedAccessibleName, annotateAriaSnapshotRefs } from './lib/aria-annotate.js';
+import { SKIP_PATTERNS, normalizedAccessibleName, annotateAriaSnapshotRefs, annotateLegacySnapshotRefs } from './lib/aria-annotate.js';
 import { selectOption } from './lib/select-option.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
@@ -55,6 +58,7 @@ import { createPageWithSessionRecovery } from './lib/new-page-recovery.js';
 import { resolveUploadPaths } from './lib/upload-paths.js';
 import { runTrustedDrag, trustedDragTimeoutMs, validateTrustedDragRequest } from './lib/trusted-drag.js';
 import { parseWheelParams, resolveViewportCenter } from './lib/interaction-params.js';
+import { scrollPage } from './lib/scroll.js';
 import { acquirePageLease, hasActivePageLeases, isPageLeased, releasePageLease, setLeasedPage } from './lib/page-lease.js';
 import { createReporter, createTabHealthTracker, collectResourceSnapshot, classifyProxyError, browserProcessTreeRssMb, browserProcessNameRssMb } from './lib/reporter.js';
 import { mountDocs } from './lib/openapi.js';
@@ -62,11 +66,16 @@ import { initSentry, captureException as sentryCaptureException, setupExpressErr
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
-import { createVirtualDisplayRegistry } from './lib/plugin-capabilities.js';
+import { createVirtualDisplayRegistry, virtualDisplayServerEnv, virtualDisplayScreen } from './lib/plugin-capabilities.js';
 import { killProcessIds } from './lib/browser-processes.js';
 import { createHealthProbe } from './lib/health-probe.js';
+import { cgroupMemory } from './lib/cgroup-memory.js';
+import { createKeepAlive, validKeepaliveMinutes, KEEPALIVE_DEFAULT_MINUTES, KEEPALIVE_MAX_MINUTES } from './lib/keepalive.js';
+import { evaluateWorldError, sourceForWorld } from './lib/evaluate-world.js';
 import { snapshotOwnedBrowserProcesses, survivingOwnedBrowserProcesses, completedBrowserProfilePaths } from './lib/process-ownership.js';
 import { killWindowsProcessTree, refreshWindowsProcesses } from './lib/windows-processes.js';
+import { createNavigationCheck, createClickNavigated } from './lib/click-navigation.js';
+import { createClickFallbacks } from './lib/click-fallbacks.js';
 import {
   safePageUrl, urlDomain, hashIdentifier,
   isDeadContextError, isPageCrashedError, isTimeoutError,
@@ -127,26 +136,12 @@ const {
   sessionsExpiredTotal, tabsReapedTotal, tabsRecycledTotal,
 } = await initMetrics({ enabled: CONFIG.prometheusEnabled });
 
-// --- Structured logging ---
-function log(level, msg, fields = {}) {
-  const entry = {
-    ts: new Date().toISOString(),
-    level,
-    msg,
-    ...fields,
-  };
-  const line = JSON.stringify(entry);
-  if (level === 'error') {
-    process.stderr.write(line + '\n');
-  } else {
-    process.stdout.write(line + '\n');
-  }
-}
+
 
 const app = express();
 const globalJsonParser = express.json({ limit: '100kb' });
 app.use((req, res, next) => {
-  if (req.method === 'POST' && /^\/tabs\/[^/]+\/evaluate$/.test(req.path)) {
+  if (req.method === 'POST' && /^\/tabs\/[^/]+\/(evaluate|evaluate-async)$/.test(req.path)) {
     return next();
   }
   return globalJsonParser(req, res, next);
@@ -417,6 +412,9 @@ function validateUrl(url) {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
+// Firefox drops cookies set to expire more than 400 days ahead instead of capping them.
+const COOKIE_MAX_LIFETIME_SECONDS = 400 * 24 * 60 * 60;
+
 app.post('/sessions/:userId/cookies', express.json({ limit: '512kb' }), async (req, res) => {
   try {
     if (CONFIG.apiKey) {
@@ -471,11 +469,13 @@ app.post('/sessions/:userId/cookies', express.json({ limit: '512kb' }), async (r
     }
 
     const allowedFields = ['name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite'];
+    const maxExpires = Math.floor(Date.now() / 1000) + COOKIE_MAX_LIFETIME_SECONDS;
     const sanitized = cookies.map(c => {
       const clean = {};
       for (const k of allowedFields) {
         if (c[k] !== undefined) clean[k] = c[k];
       }
+      if (typeof clean.expires === 'number' && clean.expires > maxExpires) clean.expires = maxExpires;
       return clean;
     });
 
@@ -667,10 +667,12 @@ const sessions = new Map();
 const SESSION_TIMEOUT_MS = CONFIG.sessionTimeoutMs;
 const MAX_SNAPSHOT_NODES = 500;
 const TAB_INACTIVITY_MS = CONFIG.tabInactivityMs;
+const keepAlive = createKeepAlive(CONFIG.keepaliveUsers);
 const MAX_SESSIONS = CONFIG.maxSessions;
 const MAX_TABS_PER_SESSION = CONFIG.maxTabsPerSession;
 const MAX_TABS_GLOBAL = CONFIG.maxTabsGlobal;
 const HANDLER_TIMEOUT_MS = CONFIG.handlerTimeoutMs;
+const SCROLL_WHEEL_TIMEOUT_MS = CONFIG.scrollWheelTimeoutMs;
 const NEW_PAGE_TIMEOUT_MS = CONFIG.newPageTimeoutMs;
 const MAX_CONCURRENT_PER_USER = CONFIG.maxConcurrentPerUser;
 const PAGE_CLOSE_TIMEOUT_MS = 5000;
@@ -679,6 +681,7 @@ const PAGE_FORCE_CLOSE_TIMEOUT_MS = 1000;
 // awaits any in-flight teardown for a user, so an unbounded close could wedge
 // every future request for that user. 10s comfortably exceeds a healthy close.
 const CONTEXT_CLOSE_TIMEOUT_MS = 10000;
+const SESSION_DESTROYING_TIMEOUT_MS = 35000;
 const NAVIGATE_TIMEOUT_MS = CONFIG.navigateTimeoutMs;
 const BUILDREFS_TIMEOUT_MS = CONFIG.buildrefsTimeoutMs;
 const NATIVE_MEM_RESTART_THRESHOLD_MB = CONFIG.nativeMemRestartThresholdMb;
@@ -777,12 +780,16 @@ async function withTabLock(tabId, operation, timeoutMs = HANDLER_TIMEOUT_MS, onT
 }
 
 function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
-    )
-  ]);
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer.unref?.();
+  });
+  // Suppress late rejections if the timeout wins the race.
+  Promise.resolve(promise).catch(() => {});
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
@@ -795,9 +802,11 @@ function navigationRequestTimeoutMs() {
 
 // A tab creation can make one bounded new-page attempt, rebuild the browser
 // session, then make one more. Keep the route deadline outside that recovery
-// budget so a healthy replacement session can return its tab.
+// budget so a healthy replacement session can return its tab, and outside the
+// initial navigation's own NAVIGATE_TIMEOUT_MS so heavy pages can be given more
+// time with that one setting.
 function tabCreateRequestTimeoutMs() {
-  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000);
+  return Math.max(requestTimeoutMs(), (NEW_PAGE_TIMEOUT_MS * 2) + 5000, NAVIGATE_TIMEOUT_MS + 5000);
 }
 
 // One-time extra budget granted to the first POST /tabs after an idle shutdown
@@ -820,25 +829,6 @@ function isTabCreateDeadlineTimeout(err) {
     typeof err?.message === 'string' &&
     err.message.startsWith('tab create timed out after') &&
     err.code !== 'new_page_timeout';
-}
-
-// The service cgroup's memory against its systemd MemoryHigh (else MemoryMax); null off cgroup v2.
-// Sitting near the cap is normal (cache fills it, swap absorbs anon); stalling there is what
-// makes new pages time out, so atCap also needs the kernel's memory pressure (PSI).
-function cgroupMemory() {
-  try {
-    const rel = fs.readFileSync('/proc/self/cgroup', 'utf8').match(/^0::(.*)$/m)?.[1];
-    if (!rel) return null;
-    const read = (name) => fs.readFileSync(`/sys/fs/cgroup${rel}/${name}`, 'utf8').trim();
-    const mb = (v) => (v === 'max' ? null : Math.round(Number(v) / 1048576));
-    const usedMb = mb(read('memory.current'));
-    const capMb = mb(read('memory.high')) ?? mb(read('memory.max'));
-    const stalledPct = Number(read('memory.pressure').match(/^some avg10=([\d.]+)/m)?.[1] ?? 0);
-    const nearCap = capMb !== null && usedMb >= capMb * 0.95;
-    return { usedMb, capMb, stalledPct, nearCap, atCap: nearCap && stalledPct >= 20 };
-  } catch {
-    return null;
-  }
 }
 
 function memoryCapResponse(res, mem) {
@@ -953,10 +943,10 @@ function clearBrowserIdleTimer() {
 
 // Detects errors that retrying cannot recover from (e.g., Camoufox binary
 // missing because postinstall was skipped). The user must run
-// `npx camoufox-js fetch` and restart; looping on this wastes resources
+// `npx camoufox fetch` and restart; looping on this wastes resources
 // and buries the actionable error under noise.
 //
-// Sentinel: matches the human-readable message thrown by camoufox-js's
+// Sentinel: matches the human-readable message thrown by camoufox's
 // FileNotFoundError in dist/pkgman.js (Version.fromPath). FileNotFoundError
 // is not exported from the public API, so substring matching is the only
 // available hook. If the upstream message changes, this regex needs an
@@ -969,7 +959,7 @@ function camoufoxInstallRemediation() {
   if (CONFIG.camoufoxExecutablePath) {
     return 'verify CAMOUFOX_EXECUTABLE points to a Camoufox bundle with properties.json, version.json, and fontconfig/';
   }
-  return 'run `npx camoufox-js fetch` then restart the server';
+  return 'run `npx camoufox fetch` then restart the server';
 }
 
 function scheduleBrowserWarmRetry(delayMs = 5000) {
@@ -1096,11 +1086,16 @@ function getTotalTabCount() {
 // Virtual display for WebGL support and anti-detection.
 // Xvfb gives Firefox a real X display with GLX, enabling software-rendered WebGL
 // via Mesa llvmpipe. Without this, WebGL returns "no context" -- a massive bot signal.
-const DEFAULT_VIRTUAL_DISPLAY_RESOLUTION = '1280x720x24';
+// The fingerprint screen is capped at this size; the Linux fingerprint pool has no screen within 1280x720.
+const DEFAULT_VIRTUAL_DISPLAY_RESOLUTION = '1920x1080x24';
 
 class DefaultVirtualDisplay extends VirtualDisplay {
-  get xvfb_args() {
-    const args = super.xvfb_args;
+  serverEnv() {
+    return virtualDisplayServerEnv();
+  }
+
+  get xvfbArgs() {
+    const args = super.xvfbArgs;
     const idx = args.indexOf('0');
     if (idx > 0 && args[idx - 1] === '-screen') {
       const patched = [...args];
@@ -1115,7 +1110,7 @@ class DefaultVirtualDisplay extends VirtualDisplay {
     if (!proc || this.xvfbDisplayFilesCleanupRegistered) return super.kill();
 
     this.xvfbDisplayFilesCleanupRegistered = true;
-    const cleanup = () => removeXvfbDisplayFiles(this.display);
+    const cleanup = () => removeXvfbDisplayFiles(this._display);
     if (proc.exitCode === null) proc.once('exit', cleanup);
     else cleanup();
     return super.kill();
@@ -1129,9 +1124,7 @@ let externalCamoufoxLaunch = null;
 function getExternalCamoufoxLaunch() {
   if (!CONFIG.camoufoxExecutablePath) return null;
   if (!externalCamoufoxLaunch) {
-    externalCamoufoxLaunch = prepareExternalCamoufoxExecutable(CONFIG.camoufoxExecutablePath, {
-      cacheDir: CONFIG.camoufoxCacheDir,
-    });
+    externalCamoufoxLaunch = prepareExternalCamoufoxExecutable(CONFIG.camoufoxExecutablePath);
     log('info', 'using external camoufox executable', {
       executablePath: externalCamoufoxLaunch.executablePath,
       resourceDir: externalCamoufoxLaunch.resourceDir,
@@ -1320,6 +1313,10 @@ function isCamoufoxGeoipError(err) {
 const virtualDisplayRegistry = createVirtualDisplayRegistry(() => new DefaultVirtualDisplay());
 
 async function buildLaunchOptionsWithGeoipFallback(baseOptions, attemptMeta) {
+  // The timeout bounds the GeoIP lookup, which has a fallback. Without GeoIP
+  // there is nothing to fall back to, and the first call also loads the
+  // fingerprint model, which can take several seconds on a slow host.
+  if (!baseOptions.geoip) return await launchOptions(baseOptions);
   try {
     return await withTimeout(launchOptions(baseOptions), GEOIP_SETUP_TIMEOUT_MS, 'GeoIP setup');
   } catch (err) {
@@ -1390,7 +1387,14 @@ async function launchBrowserInstance() {
         geoip: !!launchProxy,
         locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
         virtual_display: vdDisplay,
+        main_world_eval: true,
+        screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
         exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
+        // Popups become managed tabs (see the page 'popup' handler), so a
+        // scripted target=_blank click must open one. Camoufox builds up to
+        // 152 shipped this pref off; 158 restores Firefox's default (on),
+        // which silently drops those popups.
+        firefox_user_prefs: { 'dom.disable_open_during_load': false },
       }, {
         attempt,
         proxyServer: launchProxy?.server || null,
@@ -1546,10 +1550,20 @@ async function closeSessionImpl(userId, session, {
     await clearSessionDownloads(session).catch(() => {});
   }
 
-  await pluginEvents.emitAsync('session:destroying', { userId: key, reason });
+  await withTimeout(
+    pluginEvents.emitAsync('session:destroying', { userId: key, reason }),
+    SESSION_DESTROYING_TIMEOUT_MS,
+    'session destroying'
+  ).catch((err) => {
+    log('warn', 'session:destroying hooks did not settle', { userId: key, reason, error: err.message });
+  });
   if (session.tracePath) {
     try {
-      await session.context.tracing.stop({ path: session.tracePath });
+      await withTimeout(
+        session.context.tracing.stop({ path: session.tracePath }),
+        CONTEXT_CLOSE_TIMEOUT_MS,
+        'tracing stop'
+      );
       log('info', 'tracing saved', { userId: key, path: session.tracePath });
     } catch (err) {
       log('warn', 'tracing.stop failed', { userId: key, error: err.message });
@@ -1564,7 +1578,13 @@ async function closeSessionImpl(userId, session, {
   await withTimeout(session.context.close(), CONTEXT_CLOSE_TIMEOUT_MS, 'context close')
     .catch((err) => { log('warn', 'context close did not settle', { userId: key, error: err.message }); });
   sessions.delete(key);
-  await pluginEvents.emitAsync('session:destroyed', { userId: key, reason });
+  await withTimeout(
+    pluginEvents.emitAsync('session:destroyed', { userId: key, reason }),
+    SESSION_DESTROYING_TIMEOUT_MS,
+    'session destroyed'
+  ).catch((err) => {
+    log('warn', 'session:destroyed hooks did not settle', { userId: key, reason, error: err.message });
+  });
 
   refreshActiveTabsGauge();
 }
@@ -1651,7 +1671,7 @@ async function getSession(userId, { trace = false } = {}) {
         log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
       }
       await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-      const context = await b.newContext(contextOptions);
+      const context = await newContextRestoringStorage(b, contextOptions, { userId: key, log });
 
       let tracePath = null;
       if (trace) {
@@ -2433,8 +2453,22 @@ async function withPageLoadDuration(action, fn) {
   }
 }
 
+// Firefox rejects a goto whose response is a file, though the download listener still saves it.
+const DOWNLOAD_STARTED = Object.freeze({ downloadStarted: true, status: () => null, headers: () => ({}) });
+
+function isDownloadStartingError(err) {
+  return /\bDownload is starting\b/.test(String(err?.message || ''));
+}
+
 async function navigatePage(page, url, { timeout = 30000 } = {}) {
-  const response = await page.goto(url, { waitUntil: 'commit', timeout });
+  let response;
+  try {
+    response = await page.goto(url, { waitUntil: 'commit', timeout });
+  } catch (err) {
+    if (isDownloadStartingError(err)) return DOWNLOAD_STARTED;
+    throw err;
+  }
+  if (response === DOWNLOAD_STARTED) return response;
   const contentType = response?.headers()?.['content-type']?.toLowerCase() || '';
   if (!contentType.startsWith('image/')) {
     await page.waitForLoadState('domcontentloaded', { timeout });
@@ -2573,7 +2607,8 @@ async function extractGoogleSerp(page) {
     }
   }
   
-  const extracted = await page.evaluate(() => {
+  // Source, not a function: page.evaluate cannot take the lib helpers as arguments.
+  const extracted = await page.evaluate(`(${(serpResultBlock, serpSnippet) => {
     const snapshot = [];
     const elements = [];
     let refCounter = 1;
@@ -2619,28 +2654,15 @@ async function extractGoogleSerp(page) {
         seenResultUrls.add(mainLink.href);
 
         // Google's organic cards are nested several wrappers below #rso. Walk up
-        // to the nearest result-sized container instead of assuming direct children.
-        const block = h3.closest('.MjjYud, .g, [data-snhf], [data-content-feature]')
-          || mainLink.parentElement?.parentElement
-          || mainLink.parentElement
-          || resultContainer;
+        // to the result card instead of assuming direct children.
+        const block = serpResultBlock(h3, mainLink, resultContainer);
         const title = h3.textContent.trim().replace(/"/g, '\\"');
         if (!title) continue;
         const href = mainLink.href;
         const cite = block.querySelector('cite');
         const displayUrl = cite ? cite.textContent.trim() : '';
 
-        let snippet = '';
-        for (const sel of ['[data-sncf]', '[data-content-feature="1"]', '.VwiC3b', 'div[style*="-webkit-line-clamp"]', 'span.aCOpRe']) {
-          const el = block.querySelector(sel);
-          if (el && !h3.contains(el)) { snippet = el.textContent.trim().slice(0, 300); break; }
-        }
-        if (!snippet) {
-          const allText = block.textContent.trim().replace(/\s+/g, ' ');
-          const titleOffset = allText.indexOf(h3.textContent.trim());
-          const afterTitle = titleOffset >= 0 ? allText.slice(titleOffset + h3.textContent.trim().length) : allText;
-          if (afterTitle.length > 20) snippet = afterTitle.trim().slice(0, 300);
-        }
+        const snippet = serpSnippet(block, h3);
 
         const refId = addRef('link', title);
         snapshot.push('- link "' + title + '" [' + refId + ']:');
@@ -2670,7 +2692,7 @@ async function extractGoogleSerp(page) {
     }
     
     return { snapshot: snapshot.join('\n'), elements };
-  });
+  }})(${serpResultBlock}, ${serpSnippet})`);
   
   const seenCounts = new Map();
   for (const el of extracted.elements) {
@@ -3529,6 +3551,9 @@ app.post('/pressure/cleanup', async (req, res) => {
  *                 navigationOk:
  *                   type: boolean
  *                   description: False when the optional initial document navigation returned HTTP 400 or higher.
+ *                 download:
+ *                   type: boolean
+ *                   description: Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change.
  *       400:
  *         description: Missing required fields.
  *         content:
@@ -3550,13 +3575,28 @@ app.post('/pressure/cleanup', async (req, res) => {
  *       503:
  *         description: >-
  *           The browser is still cold-starting (coalesced context build warming up)
- *           and the route deadline fired before it finished. Retriable — honor the
- *           Retry-After header. Also returned for memory-cap and Fly admission bounces.
+ *           and the route deadline fired before it finished (code tab_create_warming).
+ *           Retriable — honor the Retry-After header. Also returned for memory-cap and
+ *           Fly admission bounces.
  *         headers:
  *           Retry-After:
  *             schema:
  *               type: integer
  *             description: Seconds to wait before retrying (present for the warming-up case).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       504:
+ *         description: >-
+ *           The browser is ready but the requested url did not load in time (code
+ *           tab_create_timeout). No tab is kept. Retriable — honor the Retry-After
+ *           header; raise NAVIGATE_TIMEOUT_MS for slow, heavy pages.
+ *         headers:
+ *           Retry-After:
+ *             schema:
+ *               type: integer
+ *             description: Seconds to wait before retrying.
  *         content:
  *           application/json:
  *             schema:
@@ -3569,6 +3609,10 @@ app.post('/tabs', async (req, res) => {
   // completed after abandonment attempts its own cleanup.
   let createdTabId = null;
   let abandoned = false;
+  // What the route is waiting on: 'session' and 'page' mean the browser is not
+  // ready yet (cold start, context build, page recovery); 'navigate' means the
+  // browser is up and the requested page is slow to load.
+  let phase = 'session';
   const discardCreatedTab = async () => {
     if (!createdTabId) return;
     const session = sessions.get(normalizeUserId(req.body.userId));
@@ -3627,6 +3671,7 @@ app.post('/tabs', async (req, res) => {
         }
       }
       
+      phase = 'page';
       const createdPage = await createPageWithRecoveryForUser(userId, session, { trace: !!trace });
       session = createdPage.session;
       let page = createdPage.page;
@@ -3651,9 +3696,11 @@ app.post('/tabs', async (req, res) => {
         const urlErr = validateUrl(url);
         if (urlErr) throw Object.assign(new Error(urlErr), { statusCode: 400 });
         tabState.lastRequestedUrl = url;
+        phase = 'navigate';
         try {
-          const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url));
+          const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url, { timeout: NAVIGATE_TIMEOUT_MS }));
           tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+          tabState.lastNavigationDownload = navigationResponse === DOWNLOAD_STARTED;
           recordNavSuccess(userId);
         } catch (navErr) {
           // A page closed by discardCreatedTab is not a navigation verdict.
@@ -3684,8 +3731,9 @@ app.post('/tabs', async (req, res) => {
               await discardCreatedTab();
               throw new Error('tab create abandoned after the route deadline');
             }
-            const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(retryPage, url));
+            const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(retryPage, url, { timeout: NAVIGATE_TIMEOUT_MS }));
             tabState.lastNavigationHttpStatus = typeof navigationResponse?.status === 'function' ? navigationResponse.status() : null;
+            tabState.lastNavigationDownload = navigationResponse === DOWNLOAD_STARTED;
             recordNavSuccess(userId);
           } else {
             if (recordNavFailure(userId)) {
@@ -3707,6 +3755,7 @@ app.post('/tabs', async (req, res) => {
         url: page.url(),
         httpStatus: tabState.lastNavigationHttpStatus,
         navigationOk: tabState.lastNavigationHttpStatus === null || tabState.lastNavigationHttpStatus < 400,
+        ...(tabState.lastNavigationDownload ? { download: true } : {}),
       };
     })();
 
@@ -3729,8 +3778,9 @@ app.post('/tabs', async (req, res) => {
       // tabCreateWork promise (never a new build), so coalescing is untouched and
       // we cannot double-build. We extend at most ONCE; if no build is in flight
       // (a genuinely stuck navigation), or the extended deadline is also
-      // exceeded, the error propagates to the catch below and Part A turns the
-      // tab-create deadline timeout into a retriable 503.
+      // exceeded, the error propagates to the catch below: a slow navigation
+      // becomes a retriable 504 (tab_create_timeout), anything earlier a
+      // retriable 503 (tab_create_warming, Part A).
       if (isTabCreateDeadlineTimeout(deadlineErr) && sessionCreations.has(tabCreateKey)) {
         log('info', 'tab create deadline extended: cold build in flight', {
           reqId: req.reqId, userId: tabCreateKey, extensionMs: TAB_CREATE_BUILD_EXTENSION_MS,
@@ -3743,7 +3793,7 @@ app.post('/tabs', async (req, res) => {
 
     res.json(result);
   } catch (err) {
-    log('error', 'tab create failed', { reqId: req.reqId, error: err.message });
+    log('error', 'tab create failed', { reqId: req.reqId, phase, error: err.message });
     abandoned = true;
     try {
       await discardCreatedTab();
@@ -3755,8 +3805,19 @@ app.post('/tabs', async (req, res) => {
     // memory_cap_reached.
     const mem = isTimeoutError(err) && err.code !== 'new_page_timeout' ? cgroupMemory() : null;
     if (mem?.nearCap) return memoryCapResponse(res, mem);
-    // PART A — the tab-create route deadline fired on a cold start that is still
-    // warming up (and, per Part B, already got its one extension). The build is
+    // The browser is up and the requested page did not load in time (the route
+    // deadline or the navigation's own timeout): a slow site, not a cold start.
+    if (phase === 'navigate' && isTimeoutError(err) && err.code !== 'new_page_timeout') {
+      res.set('Retry-After', '5');
+      return res.status(504).json({
+        error: 'The page took too long to load, retry shortly',
+        code: 'tab_create_timeout',
+        retryable: true,
+        recovery: 'retry',
+      });
+    }
+    // PART A — the tab-create route deadline fired before the page was opened:
+    // a cold start that is still warming up (and, per Part B, already got its one extension). The build is
     // coalesced and typically completes microseconds later, so a generic 500
     // would be a lie: the work is succeeding. Return a retriable 503 that clients
     // can detect by field, not prose. This sits AFTER the near-cap bounce so the
@@ -3853,6 +3914,9 @@ app.post('/tabs', async (req, res) => {
  *                 navigationOk:
  *                   type: boolean
  *                   description: False when the final document returned an HTTP status of 400 or greater.
+ *                 download:
+ *                   type: boolean
+ *                   description: Present and true when the URL was a file. The browser saved it (GET /tabs/{tabId}/downloads) and the page did not change.
  *       400:
  *         description: Bad request.
  *         content:
@@ -3891,6 +3955,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
       const searchFallbacks = getSearchFallbacks(macro, query);
       let searchFallback = null;
       let navigationHttpStatus = null;
+      let navigationDownload = false;
       
       if (!targetUrl) throw new Error('url or macro required');
       
@@ -3974,6 +4039,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
             ]);
             tabState.lastNavigationHttpStatus = typeof response?.status === 'function' ? response.status() : null;
             navigationHttpStatus = tabState.lastNavigationHttpStatus;
+            navigationDownload = response === DOWNLOAD_STARTED;
             if (response && response.status() >= 500) {
               tabState.lastSnapshot = null;
               throw Object.assign(
@@ -4208,6 +4274,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           refsAvailable: tabState.refs.size > 0,
           httpStatus: navigationHttpStatus,
           navigationOk: navigationHttpStatus === null || navigationHttpStatus < 400,
+          ...(navigationDownload ? { download: true } : {}),
           ...searchFallback,
         };
       }, navigationRequestTimeoutMs());
@@ -4651,7 +4718,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  * /tabs/{tabId}/wait:
  *   post:
  *     tags: [Interaction]
- *     summary: Wait for a selector or timeout
+ *     summary: Wait for a selector or for the page to settle
+ *     description: |
+ *       Without `selector`, waits for the page to settle (load, optional network idle) and
+ *       answers 200 even if it is not fully ready (`ready: false`). With `selector`, waits
+ *       until an element matching it reaches `state` and answers 408 if it does not within
+ *       `timeout`; the tab is kept.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4670,9 +4742,21 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *                 type: string
  *               selector:
  *                 type: string
+ *                 description: CSS (or Playwright) selector to wait for.
+ *               state:
+ *                 type: string
+ *                 enum: [visible, attached, hidden, detached]
+ *                 default: visible
+ *                 description: State the selector must reach. Only used with `selector`.
  *               timeout:
  *                 type: integer
- *                 description: Max wait in ms.
+ *                 description: Max wait in ms (default 10000).
+ *               waitForNetwork:
+ *                 type: boolean
+ *                 description: Without `selector`, also wait for network idle (default true).
+ *               dismissConsent:
+ *                 type: boolean
+ *                 description: Try to dismiss a cookie/consent dialog first (default false).
  *     responses:
  *       200:
  *         description: Wait completed.
@@ -4683,6 +4767,20 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *               properties:
  *                 ok:
  *                   type: boolean
+ *                 ready:
+ *                   type: boolean
+ *       400:
+ *         description: Invalid selector, state or timeout.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       408:
+ *         description: The selector did not reach the requested state in time (code selector_timeout). The tab is kept.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       404:
  *         description: Tab not found.
  *         content:
@@ -4690,18 +4788,59 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
+const WAIT_SELECTOR_STATES = new Set(['visible', 'attached', 'hidden', 'detached']);
+
 app.post('/tabs/:tabId/wait', async (req, res) => {
   try {
-    const { userId, timeout = 10000, waitForNetwork = true, dismissConsent = false } = req.body;
+    const { userId, waitForNetwork = true, dismissConsent = false, state = 'visible' } = req.body;
+    const timeout = req.body.timeout ?? 10000;
+    // An empty or null selector means "no selector", as it did before selectors were honoured.
+    const selector = req.body.selector == null || req.body.selector === '' ? undefined : req.body.selector;
+    if (selector !== undefined) {
+      if (typeof selector !== 'string' || !selector.trim()) {
+        return res.status(400).json({ error: 'selector must be a non-empty string' });
+      }
+      if (!WAIT_SELECTOR_STATES.has(state)) {
+        return res.status(400).json({ error: `state must be one of: ${[...WAIT_SELECTOR_STATES].join(', ')}` });
+      }
+      // Playwright treats 0 as "no timeout": never let a request hang forever.
+      if (!Number.isFinite(timeout) || timeout <= 0) {
+        return res.status(400).json({ error: 'timeout must be a positive number of milliseconds' });
+      }
+    }
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
     session.lastAccess = Date.now();
     
     const { tabState } = found;
-    const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
-    
-    res.json({ ok: true, ready });
+    if (selector === undefined) {
+      const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
+      return res.json({ ok: true, ready });
+    }
+
+    const deadline = Date.now() + timeout;
+    if (dismissConsent) {
+      // Only the consent step: no network/hydration wait, so the selector keeps its budget.
+      await waitForPageReady(tabState.page, {
+        timeout, waitForNetwork: false, waitForHydration: false, settleMs: 0, dismissConsent,
+      });
+    }
+    try {
+      await tabState.page.waitForSelector(selector, { state, timeout: Math.max(1, deadline - Date.now()) });
+    } catch (err) {
+      // A selector that never shows up is the caller's answer, not a stuck tab:
+      // answer here so handleRouteError does not count it towards auto-destroy.
+      if (isTimeoutError(err)) {
+        return res.status(408).json({
+          ok: false,
+          error: `Selector ${JSON.stringify(selector)} did not become ${state} within ${timeout}ms`,
+          code: 'selector_timeout', selector, state, timeout, retryable: true, tabKept: true,
+        });
+      }
+      throw err; // invalid selector -> handleRouteError answers 400 invalid_selector
+    }
+    res.json({ ok: true, ready: true, selector, state });
   } catch (err) {
     log('error', 'wait failed', { reqId: req.reqId, error: err.message });
     handleRouteError(err, req, res);
@@ -4810,59 +4949,12 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
       const clickStart = Date.now();
       const remainingBudget = () => Math.max(0, HANDLER_TIMEOUT_MS - 2000 - (Date.now() - clickStart));
-      // Full mouse event sequence for stubborn JS click handlers (mirrors Swift WebView.swift)
-      // Dispatches: mouseover -> mouseenter -> mousedown -> mouseup -> click
-      const dispatchDomClick = async (locator) => {
-        await locator.evaluate((element) => {
-          if (!(element instanceof HTMLElement)) throw new Error('Element is not an HTMLElement');
-          element.click();
-        });
-        log('info', 'DOM click dispatched after Playwright click failure');
-      };
-
-      const dispatchMouseSequence = async (locator) => {
-        // boundingBox() with no timeout inherits Playwright's 30s default, which
-        // silently eats the entire handler budget when the element detached after
-        // the failed click attempt (the page changed under us). Bound it to the
-        // remaining budget (capped at 3s) so the route fails fast with an
-        // actionable 422 instead of blowing HANDLER_TIMEOUT_MS into a 500.
-        // NOTE: the message deliberately avoids the 'timed out after' phrase so
-        // isTimeoutError() doesn't classify a detached element as a navigation
-        // timeout and destroy the whole session in handleRouteError().
-        const bboxTimeout = Math.max(500, Math.min(3000, remainingBudget()));
-        let box;
-        try {
-          box = await locator.boundingBox({ timeout: bboxTimeout });
-        } catch (e) {
-          const detachedErr = new Error(`Element not actionable: no bounding box within ${bboxTimeout}ms (element likely detached after page change). Call snapshot to refresh refs and retry.`);
-          detachedErr.statusCode = 422;
-          throw detachedErr;
-        }
-        if (!box) throw new Error('Element not visible (no bounding box)');
-        
-        const x = box.x + box.width / 2;
-        const y = box.y + box.height / 2;
-        
-        // Move mouse to element (triggers mouseover/mouseenter)
-        await withTimeout(tabState.page.mouse.move(x, y), Math.max(1, remainingBudget()), 'native mouse move');
-        await tabState.page.waitForTimeout(50);
-        
-        // Full click sequence
-        await withTimeout(tabState.page.mouse.down(), Math.max(1, remainingBudget()), 'native mouse down');
-        await tabState.page.waitForTimeout(50);
-        await withTimeout(tabState.page.mouse.up(), Math.max(1, remainingBudget()), 'native mouse up');
-        
-        log('info', 'mouse sequence dispatched', { x: x.toFixed(0), y: y.toFixed(0) });
-      };
-      
-      const recoverForceClickFailure = async (locator) => {
-        try {
-          await dispatchDomClick(locator);
-        } catch (domErr) {
-          log('warn', 'DOM click fallback failed, trying mouse sequence', { error: domErr.message });
-          await dispatchMouseSequence(locator);
-        }
-      };
+      const { dispatchDomClick, dispatchMouseSequence, recoverForceClickFailure } = createClickFallbacks({
+        page: tabState.page,
+        remainingBudget,
+        log,
+        withTimeout,
+      });
 
       // On Google SERPs, skip the normal click attempt (always intercepted by overlays)
       // and go directly to force click -- saves 5s timeout per click
@@ -4883,41 +4975,51 @@ app.post('/tabs/:tabId/click', async (req, res) => {
           }
         }
         const click = async (options) => clickWithDownloadGuard(tabState, () => locator.click(options));
-        
-        if (onGoogleSerp) {
-          try {
-            await click({ timeout: 3000, force: true });
-          } catch (forceErr) {
-            log('warn', 'google force click failed, trying DOM click fallback');
-            await recoverForceClickFailure(locator);
-          }
-          return;
-        }
+        const navigatedSinceClick = createNavigationCheck(tabState.page);
+        const clickNavigated = createClickNavigated(navigatedSinceClick, remainingBudget, log);
         
         try {
-          // First try normal click (respects visibility, enabled, not-obscured)
-          await click({ timeout: 3000 });
-        } catch (err) {
-          // Fallback 1: If intercepted by overlay, retry with force
-          if (err.message.includes('intercepts pointer events')) {
-            log('warn', 'click intercepted, retrying with force');
+          if (onGoogleSerp) {
             try {
               await click({ timeout: 3000, force: true });
             } catch (forceErr) {
-              log('warn', 'force click failed, trying DOM click fallback');
+              if (await clickNavigated(forceErr)) return;
+              log('warn', 'google force click failed, trying DOM click fallback');
               await recoverForceClickFailure(locator);
             }
-          } else if (err.message.includes('not visible') || err.message.toLowerCase().includes('timeout')) {
-            log('warn', 'click timeout, retrying with force');
-            try {
-              await click({ timeout: Math.max(1, Math.min(3000, remainingBudget())), force: true });
-            } catch (forceErr) {
-              log('warn', 'force click failed, trying DOM click fallback');
-              await recoverForceClickFailure(locator);
-            }
-          } else {
-            throw err;
+            return;
           }
+
+          try {
+            // First try normal click (respects visibility, enabled, not-obscured)
+            await click({ timeout: 3000 });
+          } catch (err) {
+            if (await clickNavigated(err)) return;
+            // Fallback 1: If intercepted by overlay, retry with force
+            if (err.message.includes('intercepts pointer events')) {
+              log('warn', 'click intercepted, retrying with force');
+              try {
+                await click({ timeout: 3000, force: true });
+              } catch (forceErr) {
+                if (await clickNavigated(forceErr)) return;
+                log('warn', 'force click failed, trying DOM click fallback');
+                await recoverForceClickFailure(locator);
+              }
+            } else if (err.message.includes('not visible') || err.message.toLowerCase().includes('timeout')) {
+              log('warn', 'click timeout, retrying with force');
+              try {
+                await click({ timeout: Math.max(1, Math.min(3000, remainingBudget())), force: true });
+              } catch (forceErr) {
+                if (await clickNavigated(forceErr)) return;
+                log('warn', 'force click failed, trying DOM click fallback');
+                await recoverForceClickFailure(locator);
+              }
+            } else {
+              throw err;
+            }
+          }
+        } finally {
+          navigatedSinceClick.dispose();
         }
       };
       
@@ -5778,9 +5880,7 @@ app.post('/tabs/:tabId/scroll', async (req, res) => {
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
     
     await withTabLock(req.params.tabId, async () => {
-      const isVertical = direction === 'up' || direction === 'down';
-      const delta = (direction === 'up' || direction === 'left') ? -amount : amount;
-      await tabState.page.mouse.wheel(isVertical ? 0 : delta, isVertical ? delta : 0);
+      await scrollPage(tabState.page, direction, amount, { wheelTimeoutMs: SCROLL_WHEEL_TIMEOUT_MS, log });
       await tabState.page.waitForTimeout(300);
     });
     
@@ -6070,6 +6170,14 @@ app.post('/tabs/:tabId/mouse-wheel', async (req, res) => {
  *               script:
  *                 type: string
  *                 description: JavaScript source evaluated in the page context before every navigation.
+ *               world:
+ *                 type: string
+ *                 enum: [main, isolated]
+ *                 default: main
+ *                 description: >
+ *                   main installs the script in the page's own JavaScript world, so a fetch or
+ *                   XHR hook sees the page's requests. isolated installs it in Camoufox's
+ *                   sandbox, where the page cannot see it and it cannot patch what the page uses.
  *     responses:
  *       200:
  *         description: Init script registered.
@@ -6106,6 +6214,8 @@ app.post('/tabs/:tabId/init-script', authMiddleware(), express.json({ limit: '25
     const { userId, script } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId required' });
     if (typeof script !== 'string' || !script.trim()) return res.status(400).json({ error: 'script (string) required' });
+    const worldError = evaluateWorldError(req.body.world);
+    if (worldError) return res.status(400).json({ error: worldError });
 
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
@@ -6116,7 +6226,7 @@ app.post('/tabs/:tabId/init-script', authMiddleware(), express.json({ limit: '25
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
 
     await withTabLock(req.params.tabId, async () => {
-      await tabState.page.addInitScript({ content: script });
+      await tabState.page.addInitScript({ content: sourceForWorld(script, req.body.world) });
     });
 
     pluginEvents.emit('tab:init-script', { userId, tabId: req.params.tabId, scriptLen: script.length });
@@ -6712,40 +6822,97 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
  *         in: query
  *         required: true
  *         schema: { type: string }
+ *       - name: Range
+ *         in: header
+ *         required: false
+ *         description: A single byte range (for example, `bytes=0-1023`).
+ *         schema: { type: string }
  *     responses:
  *       200:
- *         description: Raw download bytes.
+ *         description: Complete download bytes.
+ *         headers:
+ *           Accept-Ranges:
+ *             schema: { type: string, enum: [bytes] }
+ *           Content-Length:
+ *             schema: { type: integer }
+ *           Content-Disposition:
+ *             schema: { type: string }
  *         content:
  *           application/octet-stream:
  *             schema: { type: string, format: binary }
+ *       206:
+ *         description: Requested byte range.
+ *         headers:
+ *           Accept-Ranges:
+ *             schema: { type: string, enum: [bytes] }
+ *           Content-Range:
+ *             schema: { type: string }
+ *           Content-Length:
+ *             schema: { type: integer }
+ *         content:
+ *           application/octet-stream:
+ *             schema: { type: string, format: binary }
+ *       416:
+ *         description: Malformed, multiple, or unsatisfiable byte range.
+ *         headers:
+ *           Content-Range:
+ *             schema: { type: string }
  *       404:
  *         description: Download is unknown, expired, failed, or unavailable.
  *         content:
  *           application/json:
  *             schema: { $ref: '#/components/schemas/Error' }
+ *   head:
+ *     tags: [Content]
+ *     summary: Fetch completed download headers
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema: { type: string }
+ *       - name: downloadId
+ *         in: path
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - name: userId
+ *         in: query
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Complete download headers.
+ *         headers:
+ *           Accept-Ranges:
+ *             schema: { type: string, enum: [bytes] }
+ *           Content-Length:
+ *             schema: { type: integer }
+ *           Content-Disposition:
+ *             schema: { type: string }
+ *       404:
+ *         description: Download is unknown, expired, failed, or unavailable.
  */
-app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
+async function downloadContentHandler(req, res) {
   try {
     const userId = req.query.userId;
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId);
-    const result = await readDownloadContent(found.tabState, req.params.downloadId, userId);
+    const result = await openDownloadContent(found.tabState, req.params.downloadId, userId);
     if (!result) return res.status(404).json({ error: 'Download not found' });
-    const filename = sanitizeFilename(result.record.filename || result.record.suggestedFilename);
-    res.set({
-      'Content-Type': result.record.mimeType || 'application/octet-stream',
-      'Content-Length': String(result.data.length),
-      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-      'Cache-Control': 'no-store',
-    });
-    return res.send(result.data);
+    return await sendDownloadContent(req, res, result);
   } catch (err) {
     failuresTotal.labels(classifyError(err), 'download_content').inc();
     log('error', 'download content failed', { reqId: req.reqId, error: err.message });
+    if (res.headersSent) {
+      if (!res.destroyed) res.destroy();
+      return;
+    }
     return res.status(404).json({ error: 'Download not found' });
   }
-});
+}
+
+app.head('/tabs/:tabId/downloads/:downloadId/content', downloadContentHandler);
+app.get('/tabs/:tabId/downloads/:downloadId/content', downloadContentHandler);
 
 // Get image elements from current page
 /**
@@ -6998,6 +7165,15 @@ app.get('/tabs/:tabId/stats', async (req, res) => {
  *                 minimum: 1000
  *                 maximum: 900000
  *                 description: Deadline for this evaluate. Defaults to the handler timeout. A timeout keeps the tab.
+ *               world:
+ *                 type: string
+ *                 enum: [main, isolated]
+ *                 default: main
+ *                 description: >
+ *                   main runs in the page's own JavaScript world, so page globals such as
+ *                   app state are visible. isolated runs in Camoufox's sandbox, which shares
+ *                   the DOM but cannot see or be seen by page scripts. An expression that
+ *                   starts with `mw:` runs in the main world either way.
  *     responses:
  *       504:
  *         description: The evaluate passed timeoutMs (code evaluate_timeout). The tab is kept and the script may still be running.
@@ -7048,6 +7224,9 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
     const { userId, expression } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId is required' });
     if (!expression) return res.status(400).json({ error: 'expression is required' });
+    const worldError = evaluateWorldError(req.body.world);
+    if (worldError) return res.status(400).json({ error: worldError });
+    const source = sourceForWorld(expression, req.body.world);
     const timeoutMs = req.body.timeoutMs ?? requestTimeoutMs();
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > EVALUATE_MAX_TIMEOUT_MS) {
       return res.status(400).json({ error: `timeoutMs must be an integer from 1000 to ${EVALUATE_MAX_TIMEOUT_MS}` });
@@ -7067,7 +7246,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
     const evaluate = () => {
       const running = { until: Date.now() + timeoutMs };
       (tabState.evaluating ??= new Set()).add(running);
-      return tabState.page.evaluate(expression).finally(() => tabState.evaluating.delete(running));
+      return tabState.page.evaluate(source).finally(() => tabState.evaluating.delete(running));
     };
     // A slow script is the caller's, not a stuck tab: on timeout the tab and its page stay up.
     // Evaluate never takes the per-tab lock: a stuck script must not block other evaluates on the
@@ -7633,6 +7812,99 @@ app.delete('/sessions/:userId', async (req, res) => {
   }
 });
 
+/**
+ * @openapi
+ * /sessions/{userId}/keepalive:
+ *   put:
+ *     tags: [Sessions]
+ *     summary: Keep a user's tabs and session from expiring for idleness
+ *     description: |
+ *       Until the deadline, the tab inactivity reaper and the session timeout skip this userId, for work that makes
+ *       no API calls, such as a person signing in over VNC. Memory pressure handling, crashed-tab reaping and
+ *       DELETE /sessions/{userId} are unchanged. userIds listed in CAMOFOX_KEEPALIVE_USERS are always kept.
+ *     parameters:
+ *       - name: userId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: false
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               minutes:
+ *                 type: number
+ *                 description: How long to keep the session, above 0 and at most 1440.
+ *                 default: 120
+ *     responses:
+ *       200:
+ *         description: Kept alive until the returned time.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                 userId:
+ *                   type: string
+ *                 until:
+ *                   type: string
+ *                   format: date-time
+ *       400:
+ *         description: Invalid minutes.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *   delete:
+ *     tags: [Sessions]
+ *     summary: End a keep-alive
+ *     description: The userId expires for idleness again. A userId listed in CAMOFOX_KEEPALIVE_USERS stays kept.
+ *     parameters:
+ *       - name: userId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Keep-alive ended.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                 userId:
+ *                   type: string
+ *                 ended:
+ *                   type: boolean
+ *                 standing:
+ *                   type: boolean
+ */
+app.put('/sessions/:userId/keepalive', authMiddleware(), (req, res) => {
+  const minutes = req.body?.minutes ?? KEEPALIVE_DEFAULT_MINUTES;
+  if (!validKeepaliveMinutes(minutes)) {
+    return res.status(400).json({ error: `minutes must be a number above 0 and at most ${KEEPALIVE_MAX_MINUTES}` });
+  }
+  const userId = normalizeUserId(req.params.userId);
+  const until = new Date(keepAlive.keep(userId, minutes)).toISOString();
+  log('info', 'session kept alive', { userId, until });
+  res.json({ ok: true, userId, until });
+});
+
+app.delete('/sessions/:userId/keepalive', authMiddleware(), (req, res) => {
+  const userId = normalizeUserId(req.params.userId);
+  const ended = keepAlive.end(userId);
+  log('info', 'session keep-alive ended', { userId, ended });
+  res.json({ ok: true, userId, ended, standing: keepAlive.isStanding(userId) });
+});
+
 // Cleanup stale sessions
 setInterval(() => {
   const now = Date.now();
@@ -7640,6 +7912,7 @@ setInterval(() => {
     const evaluating = Array.from(session.tabGroups.values()).some((group) =>
       Array.from(group.values()).some((tabState) => isEvaluating(tabState, now)));
     if (evaluating) session.lastAccess = now;
+    if (keepAlive.isKeptAlive(userId, now)) session.lastAccess = now;
     if (SESSION_TIMEOUT_MS > 0 && now - session.lastAccess > SESSION_TIMEOUT_MS) {
       session._closing = true;
       const idleMs = now - session.lastAccess;
@@ -7708,7 +7981,7 @@ setInterval(() => {
   for (const [userId, session] of sessions) {
     for (const [listItemId, group] of session.tabGroups) {
       for (const [tabId, tabState] of group) {
-        if (!tabState._lastReaperCheck || isEvaluating(tabState, now)) {
+        if (!tabState._lastReaperCheck || isEvaluating(tabState, now) || keepAlive.isKeptAlive(userId, now)) {
           tabState._lastReaperCheck = now;
           tabState._lastReaperToolCalls = tabState.toolCalls;
           continue;
@@ -8389,25 +8662,7 @@ app.get('/snapshot', async (req, res) => {
     const structure = attachStructureRefs(await extractPageStructure(tabState.page), tabState.refs);
     let annotatedYaml = ariaYaml || '';
     if (annotatedYaml && tabState.refs.size > 0) {
-      const refsByKey = new Map();
-      for (const [refId, el] of tabState.refs) {
-        const key = `${el.role}:${el.name || ''}`;
-        if (!refsByKey.has(key)) refsByKey.set(key, refId);
-      }
-      
-      const lines = annotatedYaml.split('\n');
-      annotatedYaml = lines.map(line => {
-        const match = line.match(/^(\s*)-\s+(\w+)(?:\s+"([^"]*)")?/);
-        if (match) {
-          const [, indent, role, name] = match;
-          const key = `${role}:${name || ''}`;
-          const refId = refsByKey.get(key);
-          if (refId) {
-            return line.replace(/^(\s*-\s+\w+)/, `$1 [${refId}]`);
-          }
-        }
-        return line;
-      }).join('\n');
+      annotatedYaml = annotateLegacySnapshotRefs(annotatedYaml, tabState.refs);
     }
     
     tabState.lastSnapshot = annotatedYaml;
@@ -8620,9 +8875,7 @@ app.post('/act', async (req, res) => {
             if (!locator) { const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none'; throw new StaleRefsError(ref, maxRef, tabState.refs.size); }
             await locator.scrollIntoViewIfNeeded({ timeout: 5000 });
           } else {
-            const isVertical = direction === 'up' || direction === 'down';
-            const delta = (direction === 'up' || direction === 'left') ? -amount : amount;
-            await tabState.page.mouse.wheel(isVertical ? 0 : delta, isVertical ? delta : 0);
+            await scrollPage(tabState.page, direction, amount, { wheelTimeoutMs: SCROLL_WHEEL_TIMEOUT_MS, log });
           }
           await tabState.page.waitForTimeout(300);
           return { ok: true, targetId };
@@ -8680,6 +8933,7 @@ app.post('/act', async (req, res) => {
 // Periodic stats beacon (every 5 min)
 setInterval(() => {
   const mem = process.memoryUsage();
+  const cg = cgroupMemory();
   let totalTabs = 0;
   for (const [, session] of sessions) {
     for (const [, group] of session.tabGroups) {
@@ -8693,6 +8947,7 @@ setInterval(() => {
     heapUsedBytes: mem.heapUsed,
     uptimeSeconds: Math.floor(process.uptime()),
     browserConnected: browser?.isConnected() ?? false,
+    cgroupUsedMb: cg?.usedMb, cgroupAnonMb: cg?.anonMb, cgroupCapMb: cg?.capMb, cgroupStalledPct: cg?.stalledPct, cgroupAtCap: cg?.atCap,
   });
 }, 5 * 60_000);
 
@@ -8794,6 +9049,7 @@ const pluginCtx = {
   auth: authMiddleware,
   ensureBrowser,
   getSession,
+  findTab,
   destroySession,
   closeSession,
   withUserLimit,
@@ -8812,7 +9068,55 @@ const pluginCtx = {
   /** The upstream VirtualDisplay class -- plugins can subclass it. */
   VirtualDisplay,
 };
-const loadedPlugins = await loadPlugins(app, pluginCtx);
+const toolRegistry = createToolRegistry({ reservedNames: new Set(TOOL_NAMES) });
+const loadedPlugins = await loadPlugins(app, pluginCtx, { toolRegistry });
+
+/**
+ * @openapi
+ * /plugins/tools:
+ *   get:
+ *     tags: [System]
+ *     summary: List MCP tools declared by loaded plugins
+ *     description: Tool definitions that loaded plugins registered for their own routes, so MCP hosts can expose them.
+ *     responses:
+ *       200:
+ *         description: Plugin tool definitions.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 tools:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       plugin:
+ *                         type: string
+ *                       name:
+ *                         type: string
+ *                       description:
+ *                         type: string
+ *                       inputSchema:
+ *                         type: object
+ *                       request:
+ *                         type: object
+ *                         properties:
+ *                           method:
+ *                             type: string
+ *                           path:
+ *                             type: string
+ *                           argsIn:
+ *                             type: string
+ *                           userId:
+ *                             type: string
+ *                           sessionKey:
+ *                             type: string
+ */
+// No route-level auth: under NODE_ENV=production with no keys, requireAuth would
+// refuse even loopback callers and plugin tools would never show. The global
+// accessKeyMiddleware still gates this route when CAMOFOX_ACCESS_KEY is set.
+app.get('/plugins/tools', pluginToolsHandler(toolRegistry));
 
 // --- OpenAPI docs (after all routes are registered) ---
 mountDocs(app);

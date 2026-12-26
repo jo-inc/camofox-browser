@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import { once } from 'events';
-import { launchOptions } from 'camoufox-js';
+import { launchOptions } from 'camoufox';
 import { firefox } from 'playwright-core';
 import { killProcessIds } from '../../lib/browser-processes.js';
 import {
@@ -82,4 +82,4 @@ testOnWindows('production cleanup kills a real Camoufox process tree', async () 
   } finally {
     await browser?.close().catch(() => {});
   }
-}, 30_000);
+}, 60_000);

@@ -1,6 +1,6 @@
 {
   "name": "@askjo/camofox-browser-mcp",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "description": "Standalone stdio MCP server exposing the camofox-browser REST API as MCP tools (Claude Code, Codex, agy, Cursor, opencode). Proxies to an already-running camofox-browser REST server — does not itself require the browser binary, Playwright, or the core server's dependencies. Initial MCP implementation contributed by @epicsagas.",
   "type": "module",
   "main": "server.mjs",
@@ -43,7 +43,8 @@
   "overrides": {
     "fast-uri": "3.1.9",
     "ip-address": "10.7.4",
-    "hono": "4.13.13",
+    "hono": "4.13.28",
+    "cross-spawn": "7.1.2",
     "qs": "6.16.1",
     "zod": "4.6.7",
     "proxy-addr": "2.0.8",

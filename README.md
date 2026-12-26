@@ -1,7 +1,7 @@
 <div align="center">
   <img src="fox.png" alt="camofox-browser" width="200" />
   <h1>camofox-browser</h1>
-  <p><strong>Anti-detection browser server for AI agents, powered by Camoufox</strong></p>
+  <p><strong>Anti-detection browser server for AI agents, powered by Camoucat (formerly Camoufox)</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
     <a href="https://github.com/jo-inc/camofox-browser/stargazers"><img src="https://img.shields.io/github/stars/jo-inc/camofox-browser" alt="GitHub stars" /></a>
@@ -9,11 +9,13 @@
     <a href="https://github.com/jo-inc/camofox-browser/commits"><img src="https://img.shields.io/github/last-commit/jo-inc/camofox-browser" alt="GitHub last commit" /></a>
   </p>
   <p>
-    Standing on the mighty shoulders of <a href="https://camoufox.com">Camoufox</a> - a Firefox fork with fingerprint spoofing at the C++ level.
+    Standing on the mighty shoulders of <a href="https://github.com/daijro/camoucat">Camoucat</a> (formerly <a href="https://camoufox.com">Camoufox</a>) - a Firefox fork with fingerprint spoofing at the C++ level.
   </p>
 </div>
 
 <br/>
+
+> **Camoufox is now Camoucat.** Mozilla sent a cease-and-desist asking the Camoufox project to change its name, so the engine is now [Camoucat](https://github.com/daijro/camoucat). camofox-browser keeps its name, its env vars and the `camoufox` npm package for compatibility. [Read why this is a mistake](https://x.com/pradeep24/status/2133337587708477762).
 
 > <a href="https://askjo.ai?ref=camofox"><img src="jo-logo.png" alt="Jo" width="80" height="80" align="left" /></a>
 >
@@ -93,6 +95,8 @@ openclaw plugins install @askjo/camofox-browser
 
 **Scripting & state:** `camofox_evaluate` | `camofox_init_script` | `camofox_import_cookies` | `camofox_export_storage_state` | `camofox_import_local_storage`
 
+Enabled plugins can add tools of their own, named `camofox_<plugin>_<name>`. The YouTube plugin adds `camofox_youtube_transcript`; the live list is served at `GET /plugins/tools`.
+
 ### Standalone
 
 Run from npm:
@@ -107,7 +111,7 @@ Or from source:
 git clone https://github.com/jo-inc/camofox-browser
 cd camofox-browser
 npm install
-npm start  # downloads Camoufox on first run (~300MB)
+npm start  # downloads Camoufox on first run (~1.3GB)
 ```
 
 Default port is `9377`. See [Environment Variables](#environment-variables) for all options.
@@ -116,7 +120,7 @@ Default port is `9377`. See [Environment Variables](#environment-variables) for 
 >
 > **External Camoufox executable:** set `CAMOUFOX_EXECUTABLE=/path/to/camoufox-bin` before `npm install` and when starting the server to skip the bundled download and launch that executable. Compatibility aliases are `CAMOUFOX_EXECUTABLE_PATH` and `CAMOFOX_EXECUTABLE_PATH`. This is useful for NixOS paths such as `/nix/store/.../camoufox-bin`; the executable must come from a Camoufox bundle that includes `properties.json`, `version.json`, and `fontconfig/`.
 >
-> **Air-gapped or custom binary management:** prefer `CAMOUFOX_EXECUTABLE` when you already have a Camoufox bundle. Otherwise disable the auto-fetch with `npm install --ignore-scripts` (skips lifecycle scripts for *every* dependency -- bluntest option) or, more surgically, `npm install --omit=optional` plus a manual `npx camoufox-js fetch` step against your mirror. Note that `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install` no longer skips the Camoufox download (the postinstall sanitizes the env locally); use `--ignore-scripts` or `CAMOUFOX_EXECUTABLE` for that.
+> **Air-gapped or custom binary management:** prefer `CAMOUFOX_EXECUTABLE` when you already have a Camoufox bundle. Otherwise disable the auto-fetch with `npm install --ignore-scripts` (skips lifecycle scripts for *every* dependency -- bluntest option) or, more surgically, `npm install --omit=optional` plus a manual `npm run fetch-bin` (or `npx camoufox fetch`) step against your mirror. Note that `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install` no longer skips the Camoufox download (the postinstall sanitizes the env locally); use `--ignore-scripts` or `CAMOUFOX_EXECUTABLE` for that. The fingerprint model is downloaded on first launch when `CAMOUFOX_EXECUTABLE` is set (postinstall skips it along with the browser fetch), so air-gapped installs must provide it via `CAMOUFOX_FPGEN_DATA` or fetch it ahead of time (e.g. `node --input-type=module -e "import 'camoufox'; import { ensureModel } from 'fpgen-js'; await ensureModel();"`).
 
 ### Docker
 
@@ -336,9 +340,11 @@ curl -X POST http://localhost:9377/sessions/agent1/cookies \
 ```bash
 docker run -p 9377:9377 \
   -e CAMOFOX_API_KEY="your-generated-key" \
-  -v ~/.camofox/cookies:/home/node/.camofox/cookies:ro \
-  camofox-browser
+  -v ~/.camofox/cookies:/home/camofox/.camofox/cookies:ro \
+  ghcr.io/jo-inc/camofox-browser
 ```
+
+> **Upgrading from 1.19 or earlier:** the image now runs as uid 1000 (`camofox`) with its data directory at `/home/camofox/.camofox` (previously `/root/.camofox`). Existing deployments must `chown -R 1000:0` their data volume and move any bind mount from `/root/.camofox/...` to `/home/camofox/.camofox/...`.
 
 For Fly.io:
 ```bash
@@ -387,7 +393,7 @@ docker run -p 9377:9377 \
   -e PROXY_PORT=46040 \
   -e PROXY_USERNAME=myuser \
   -e PROXY_PASSWORD=mypass \
-  camofox-browser
+  ghcr.io/jo-inc/camofox-browser
 ```
 
 When a proxy is configured:
@@ -600,6 +606,15 @@ curl -X POST http://localhost:9377/youtube/transcript \
 
 Uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) when available (fast, no browser needed). Falls back to a browser-based intercept method if yt-dlp is not installed -- this is slower and less reliable due to YouTube ad pre-rolls.
 
+### Evaluate Jobs (opt-in plugin)
+
+Disabled by default. Enable with `ENABLE_EVALUATE_JOBS=1` or `"evaluate-jobs": { "enabled": true }` in `camofox.config.json`. See [plugins/evaluate-jobs](plugins/evaluate-jobs/).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/tabs/:id/evaluate-async` | Start an evaluate as a job; answers 202 with its `jobId` |
+| `GET` | `/tabs/:id/evaluate-async/:jobId` | Read a job's state and result; `waitMs` long-polls until it settles |
+
 ### Server
 
 | Method | Endpoint | Description |
@@ -667,11 +682,13 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `SESSION_TIMEOUT_MS` | Session inactivity timeout (0 = never) | `600000` (10min) |
 | `BROWSER_IDLE_TIMEOUT_MS` | Kill browser when idle (0 = never) | `300000` (5min) |
 | `CAMOFOX_INTERACTIVE` | Interactive browser mode: `desktop` opens a real local Camoufox window; `off` keeps normal headless behavior | `off` |
+| `CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS` | How long `POST /tabs/:tabId/scroll` and the `scroll` action of `/act` wait for the mouse wheel to settle before scrolling the window with `scrollBy` instead | `2500` |
 | `HANDLER_TIMEOUT_MS` | Max time for any handler | `30000` (30s) |
+| `NAVIGATE_TIMEOUT_MS` | Max time to load a page, for `POST /tabs` with a `url` and for navigation. Raise it for slow, heavy pages; a page that does not load in time returns a retryable `504` (`tab_create_timeout`). | `30000` (30s) |
 | `CAMOFOX_SHUTDOWN_TIMEOUT_MS` | Maximum time graceful shutdown waits for persistence checkpoints and browser/session cleanup before forcing exit. Must be a positive integer. | `45000` (45s) |
 | `MAX_CONCURRENT_PER_USER` | Concurrent request cap per user | `3` |
 | `MAX_OLD_SPACE_SIZE` | Node.js V8 JavaScript-heap limit (MB), passed to `node --max-old-space-size`. Raise it (e.g. `256`/`512`) if the Node process hits heap-allocation errors under heavy load. Note: this caps only the JS heap -- it does **not** bound the Camoufox/Firefox process tree or large external buffers (screenshots, download artifacts), which are the usual drivers of native-memory growth. For those, see `BROWSER_RSS_RESTART_THRESHOLD_MB` and `NATIVE_MEM_RESTART_THRESHOLD_MB`. | `128` |
-| `BROWSER_RSS_RESTART_THRESHOLD_MB` | Restart the browser when the Camoufox/Firefox process-tree RSS grows past this. Runs in both idle and active phases (active-phase restarts close live sessions first, so clients get a retryable `503`). | `1500` |
+| `BROWSER_RSS_RESTART_THRESHOLD_MB` | Restart the browser when the Camoufox/Firefox process-tree RSS grows past this. Runs in both idle and active phases (active-phase restarts close live sessions first, so clients get a retryable `503`). | `2000` |
 | `NATIVE_MEM_RESTART_THRESHOLD_MB` | Restart the browser when Node's native (non-heap) memory grows past this above its idle baseline. Checked only while idle. | `300` |
 | `PROXY_STRATEGY` | Proxy mode: `backconnect` (rotating sticky sessions) or blank (single endpoint) | - |
 | `PROXY_PROTOCOL` | Proxy protocol: `http`, `https`, `socks4`, or `socks5`. | `http` |
@@ -685,6 +702,7 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `PROXY_COUNTRY` | Target country for proxy geo-targeting | - |
 | `PROXY_STATE` | Target state/region for proxy geo-targeting | - |
 | `TAB_INACTIVITY_MS` | Close tabs idle longer than this | `300000` (5min) |
+| `CAMOFOX_KEEPALIVE_USERS` | Comma-separated userIds whose tabs and session never expire for idleness (see `PUT /sessions/:userId/keepalive` for a temporary keep-alive) | - |
 | `CAMOFOX_CRASH_REPORT_ENABLED` | Enable anonymized crash/hang telemetry (`false` to disable) | `true` |
 | `CAMOFOX_CRASH_REPORT_URL` | Telemetry endpoint ([self-hosted endpoint](#self-hosted-telemetry-endpoint)) | `https://camofox-telemetry.askjo.workers.dev/report` |
 | `CAMOFOX_CRASH_REPORT_REPO` | GitHub repo for telemetry issues | `jo-inc/camofox-browser` |
@@ -694,6 +712,7 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `VNC_BIND` | noVNC listen address; set `0.0.0.0` to reach noVNC through a published container port | `127.0.0.1` |
 | `VNC_RFB_BIND` | Native VNC listen address; non-loopback requires `VNC_PASSWORD` and does not change with `VNC_BIND` | `127.0.0.1` |
 | `NOVNC_PORT` | noVNC web UI port | `6080` |
+| `ENABLE_EVALUATE_JOBS` | Enable the evaluate-jobs plugin (`1`) | - |
 
 ## Interactive desktop browser
 
@@ -751,7 +770,7 @@ The cookie import endpoint (`POST /sessions/:userId/cookies`) is gated behind `C
 
 ### Binary download
 
-The Camoufox browser engine (~300MB) is downloaded at `npm install` time by [`camoufox-js`](https://www.npmjs.com/package/camoufox-js), an npm package maintained by the [Camoufox project](https://camoufox.com). It downloads from [official GitHub releases](https://github.com/nicedayzhu/camoufox/releases) with integrity verification handled by `camoufox-js`. No custom download URLs, no URL shorteners, no raw IP addresses.
+The Camoucat browser engine (formerly Camoufox, ~1.3GB) is downloaded at `npm install` time by [`camoufox`](https://www.npmjs.com/package/camoufox), the official TypeScript launcher maintained by the [Camoucat project](https://github.com/daijro/camoucat) ([source](https://github.com/daijro/camoucat/tree/main/typescript)). It downloads the browser release the package is paired with from [official GitHub releases](https://github.com/daijro/camoucat/releases) and checks it against the sha256 digest GitHub publishes for the asset before unpacking. No custom download URLs, no URL shorteners, no raw IP addresses.
 
 ### Telemetry
 
@@ -786,7 +805,7 @@ npm install @askjo/camofox-browser
 
 ## Credits
 
-- [Camoufox](https://camoufox.com) - Firefox-based browser with C++ anti-detection
+- [Camoucat](https://github.com/daijro/camoucat) (formerly [Camoufox](https://camoufox.com)) - Firefox-based browser with C++ anti-detection
 - [Donate to Camoufox's original creator daijro](https://camoufox.com/about/)
 - [OpenClaw](https://openclaw.ai) - Open-source AI agent framework
 

@@ -3,8 +3,8 @@
 
 FROM node:22-trixie-slim
 
-ARG CAMOUFOX_VERSION=152.0.4
-ARG CAMOUFOX_RELEASE=beta.30
+ARG CAMOUFOX_VERSION=158.0.1
+ARG CAMOUFOX_RELEASE=beta.41
 ARG TARGETARCH
 ARG YT_DLP_VERSION=2026.08.19
 ARG YT_DLP_SHA256_AMD64=58162f9bfdc27458ea47bfcb311cf47028f17d8154a8bf7d689861d46399230a
@@ -42,25 +42,32 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
     unzip \
+    # setpriv, required by camoufox's VirtualDisplay for headless Xvfb
+    util-linux \
     # Native-module build tools. better-sqlite3 may compile from source on arm64.
     build-essential \
     python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and install Camoufox
+# Download and install Camoufox. It is launched in place through
+# CAMOUFOX_EXECUTABLE, which also makes the npm postinstall skip its own fetch.
+# XDG_CACHE_HOME is the camoufox package's data directory (fingerprint model,
+# fontconfig, GeoIP); it is group-0 writable for the runtime user below.
+ENV XDG_CACHE_HOME=/opt/camoufox-cache
+ENV CAMOUFOX_EXECUTABLE=/opt/camoufox/camoufox-bin
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64) CAMOUFOX_ARCH="x86_64" ;; \
       arm64) CAMOUFOX_ARCH="arm64" ;; \
       *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
     esac; \
-    mkdir -p /root/.cache/camoufox; \
+    mkdir -p /opt/camoufox ${XDG_CACHE_HOME}/camoufox; \
     curl -fSL "https://github.com/daijro/camoufox/releases/download/v${CAMOUFOX_VERSION}-${CAMOUFOX_RELEASE}/camoufox-${CAMOUFOX_VERSION}-${CAMOUFOX_RELEASE}-lin.${CAMOUFOX_ARCH}.zip" \
       -o /tmp/camoufox.zip; \
-    (unzip -q /tmp/camoufox.zip -d /root/.cache/camoufox || true); \
-    chmod -R 755 /root/.cache/camoufox; \
-    echo "{\"version\":\"${CAMOUFOX_VERSION}\",\"release\":\"${CAMOUFOX_RELEASE}\"}" > /root/.cache/camoufox/version.json; \
-    test -f /root/.cache/camoufox/camoufox-bin && echo "Camoufox installed successfully"; \
+    (unzip -q /tmp/camoufox.zip -d /opt/camoufox || true); \
+    chmod -R 755 /opt/camoufox; \
+    echo "{\"version\":\"${CAMOUFOX_VERSION}\",\"release\":\"${CAMOUFOX_RELEASE}\"}" > /opt/camoufox/version.json; \
+    test -x "${CAMOUFOX_EXECUTABLE}" && echo "Camoufox installed successfully"; \
     rm /tmp/camoufox.zip
 
 WORKDIR /app
@@ -75,6 +82,11 @@ COPY scripts/ ./scripts/
 RUN npm ci --omit=dev \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
+
+# The camoufox package generates fingerprints from fpgen's model, which it would
+# otherwise download on the first launch. Importing camoufox first points fpgen
+# at ${XDG_CACHE_HOME}/camoufox/fpgen; ensureModel verifies the pinned sha256.
+RUN node --input-type=module -e "import 'camoufox'; import { ensureModel } from 'fpgen-js'; await ensureModel();"
 
 COPY server.js ./
 COPY camofox.config.json ./
@@ -99,5 +111,21 @@ ENV NODE_ENV=production
 ENV CAMOFOX_PORT=9377
 
 EXPOSE 9377
+
+# Run as uid 1000 with primary group 0 (same as the default Dockerfile), so an
+# arbitrary UID with GID 0 also works. HOME holds the writable runtime dirs;
+# XDG_CACHE_HOME stays writable for the fingerprint model, fontconfig and GeoIP
+# files the camoufox package writes there at launch.
+ENV HOME=/home/camofox
+RUN userdel -r node 2>/dev/null || true \
+    && useradd -u 1000 -g 0 -m -d /home/camofox -s /usr/sbin/nologin camofox \
+    && mkdir -p /home/camofox/.camofox/cookies \
+               /home/camofox/.camofox/uploads \
+               /home/camofox/.camofox/profiles \
+               /home/camofox/.camofox/traces \
+    && chgrp -R 0 /home/camofox /app ${XDG_CACHE_HOME} \
+    && chmod -R g=u /home/camofox /app ${XDG_CACHE_HOME}
+
+USER 1000
 
 CMD ["sh", "-c", "node --max-old-space-size=${MAX_OLD_SPACE_SIZE:-128} server.js"]

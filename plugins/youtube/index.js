@@ -23,6 +23,20 @@ export async function register(app, ctx, pluginConfig = {}) {
   // Auth off by default -- matches pre-plugin behavior. Set { "auth": true } to require auth.
   const middleware = pluginConfig.auth === true ? ctx.auth() : (_req, _res, next) => next();
 
+  ctx.plugin.registerTool({
+    name: 'camofox_youtube_transcript',
+    description: 'Return the transcript of a YouTube video, using yt-dlp with a browser fallback.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'YouTube video URL' },
+        languages: { type: 'array', items: { type: 'string' }, description: 'Preferred caption languages, default ["en"]' },
+      },
+      required: ['url'],
+    },
+    request: { method: 'POST', path: '/youtube/transcript', argsIn: 'body', userId: 'none' },
+  });
+
   app.post('/youtube/transcript', middleware, async (req, res) => {
     const reqId = req.reqId;
     try {

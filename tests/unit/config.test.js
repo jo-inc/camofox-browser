@@ -129,7 +129,7 @@ describe('loadConfig', () => {
 
   test('configures browser RSS restart threshold', () => {
     delete process.env.BROWSER_RSS_RESTART_THRESHOLD_MB;
-    expect(loadConfig().browserRssRestartThresholdMb).toBe(1500);
+    expect(loadConfig().browserRssRestartThresholdMb).toBe(2000);
 
     process.env.BROWSER_RSS_RESTART_THRESHOLD_MB = '2048';
     expect(loadConfig().browserRssRestartThresholdMb).toBe(2048);
@@ -143,6 +143,22 @@ describe('loadConfig', () => {
     const config = loadConfig();
     expect(config.navigateTimeoutMs).toBe(60000);
     expect(config.serverEnv.NAVIGATE_TIMEOUT_MS).toBe('60000');
+  });
+
+  test('uses a positive scroll wheel timeout and forwards it to server subprocesses', () => {
+    delete process.env.CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS;
+    expect(loadConfig().scrollWheelTimeoutMs).toBe(2500);
+
+    process.env.CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS = '4000';
+    const configured = loadConfig();
+    expect(configured.scrollWheelTimeoutMs).toBe(4000);
+    expect(configured.serverEnv.CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS).toBe('4000');
+
+    for (const value of ['0', '-1', 'not-a-number', 'Infinity']) {
+      process.env.CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS = value;
+      expect(loadConfig().scrollWheelTimeoutMs).toBe(2500);
+    }
+    delete process.env.CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS;
   });
 
   test('uses a positive shutdown watchdog timeout and forwards it to server subprocesses', () => {

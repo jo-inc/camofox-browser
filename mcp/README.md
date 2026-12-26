@@ -15,7 +15,7 @@ The MCP server is a thin stdio client over the camofox REST server. Two pieces:
 
 Registering the MCP server does **not** require being inside the camofox-browser checkout. The examples below work from any directory.
 
-`mcp/` is also an **independently installable package** (`@askjo/camofox-browser-mcp`, its own `package.json`). It depends on nothing but `@modelcontextprotocol/sdk` — no `camoufox-js`, `playwright-core`, `express`, or the ~300MB browser binary download that the core server pulls in. Tool names, JSON-Schema parameters, REST routes, and response shaping are defined in `mcp/lib/tool-contracts.mjs`, which ships inside the standalone package. The OpenClaw plugin (`plugin.ts`) imports the same canonical module, so the two hosts cannot drift. See **Option D** below if you only want the MCP adapter (e.g. pointing `CAMOFOX_BASE_URL` at a REST server running elsewhere).
+`mcp/` is also an **independently installable package** (`@askjo/camofox-browser-mcp`, its own `package.json`). It depends on nothing but `@modelcontextprotocol/sdk` — no `camoufox`, `playwright-core`, `express`, or the ~1.3GB browser binary download that the core server pulls in. Tool names, JSON-Schema parameters, REST routes, and response shaping are defined in `mcp/lib/tool-contracts.mjs`, which ships inside the standalone package. The OpenClaw plugin (`plugin.ts`) imports the same canonical module, so the two hosts cannot drift. See **Option D** below if you only want the MCP adapter (e.g. pointing `CAMOFOX_BASE_URL` at a REST server running elsewhere).
 
 ## 1. Start the REST server
 
@@ -23,7 +23,7 @@ Clone the repo and start the server (one-time binary download on first run):
 
 ```bash
 git clone https://github.com/jo-inc/camofox-browser && cd camofox-browser
-npm install   # downloads Camoufox (~300MB) on first run
+npm install   # downloads Camoufox (~1.3GB) on first run
 npm start     # → http://localhost:9377
 ```
 
@@ -45,7 +45,7 @@ npm install -g @askjo/camofox-browser
 npx -y @askjo/camofox-browser-mcp
 
 # Option D — MCP adapter only, no core server deps (lightest footprint)
-#   Skips camoufox-js/playwright-core/express and the browser binary download —
+#   Skips camoufox/playwright-core/express and the browser binary download —
 #   use this if a camofox-browser REST server is already running (locally or
 #   remotely) and you only need the stdio adapter.
 git clone https://github.com/jo-inc/camofox-browser && cd camofox-browser/mcp
@@ -180,7 +180,7 @@ You should see 12 tools: `camofox_create_tab`, `camofox_snapshot`, `camofox_clic
 | `camofox_snapshot` | Accessibility snapshot + element refs (`e1`, `e2`, ...) + screenshot |
 | `camofox_navigate` | Go to a URL **or** use a search macro (`@google_search`, `@reddit_search`, ...) |
 | `camofox_click` | Click by element ref (`e1`) or CSS selector |
-| `camofox_type` | Type text into a ref/selector, optional `pressEnter` |
+| `camofox_type` | Type text into a ref/selector, optional `pressEnter`; `mode: "keyboard"` sends real key presses (optional `delay` ms between keys) |
 | `camofox_upload` | Attach files to an upload control; `path` (string or array) must be absolute and inside the REST server's `CAMOFOX_UPLOADS_DIR`, optional trigger `ref`/`selector` |
 | `camofox_scroll` | Scroll by pixels (unreliable on lazy-load pages — prefer `camofox_evaluate`) |
 | `camofox_screenshot` | Standalone screenshot, optional `fullPage: true` for the full scrollable page |
@@ -188,6 +188,10 @@ You should see 12 tools: `camofox_create_tab`, `camofox_snapshot`, `camofox_clic
 | `camofox_list_tabs` | List open tabs in this session |
 | `camofox_close_tab` | Close a tab |
 | `camofox_import_cookies` | Import a Netscape cookie file (needs `CAMOFOX_API_KEY`) |
+
+### Plugin tools
+
+Plugins loaded in the REST server can declare their own tools (for example `camofox_youtube_transcript` from the YouTube plugin). The MCP server does not hardcode them: it fetches `GET /plugins/tools` from `CAMOFOX_BASE_URL` each time the host lists tools and adds them after the built-in ones. The fetch uses the same `CAMOFOX_ACCESS_KEY` (or `CAMOFOX_API_KEY`) bearer as tool calls and gives up after 2 seconds. If the REST server is down or too old to have that route, only the built-in tools are listed and the MCP server retries in the background (2 s, doubling up to 60 s); when the plugin tool set changes it sends `notifications/tools/list_changed` so the host can list again.
 
 ## Workflow
 
@@ -215,6 +219,7 @@ Element refs are unambiguous and preferred over CSS selectors — a selector tha
 ## Troubleshooting
 
 - **`503 session_expired` / `tab create timed out`** — the REST server's browser session died (often after a prior failed call destabilized it). Restart `npm start`.
+- **`503 tab_create_warming`** — the browser, or a big saved profile's restore, was still warming up when the server's tab-create deadline passed; the work carries on server-side. The adapter retries it for you, honouring `Retry-After`, for up to about 90 s, and writes one line to stderr per retry. A tool call returns the tab, or a final error ending `(still warming up after N retries over S s)`.
 - **`camofox_scroll` returns `{ok:true}` but the page doesn't move** — expected on lazy-load / virtual-scroll pages; the server's `mouse.wheel` no-ops there. Use `camofox_evaluate` with `window.scrollTo` / `scrollBy`.
 - **`422 strict mode violation ... resolved to N elements`** on `click` — CSS selector matched multiple elements. Re-snapshot and click by element ref.
 - **`403 Forbidden` on `camofox_import_cookies`** — key mismatch between REST server and MCP server, or hitting a remote server without `CAMOFOX_API_KEY`.

@@ -9,6 +9,7 @@ import {
   captureFetchedResource,
   getDownloadsList,
   readDownloadContent,
+  openDownloadContent,
   cleanupExpiredDownloads,
   MAX_DOWNLOAD_ARTIFACT_BYTES,
   DOWNLOAD_ROOT,
@@ -148,6 +149,50 @@ describe('lib/downloads', () => {
     });
   });
 
+  describe('blob downloads', () => {
+    const blobTab = () => {
+      const tab = { downloads: [], downloadEventSequence: 0, visitedUrls: new Set() };
+      tab.page = {
+        on: (_event, callback) => { tab.handler = callback; },
+        evaluate: async () => { throw new Error('page.evaluate: Permission denied to access property "constructor"'); },
+      };
+      return tab;
+    };
+
+    test('saves blob downloads through the browser download', async () => {
+      const tabState = blobTab();
+      attachDownloadListener(tabState, 'tab-1', () => {});
+      await tabState.handler({
+        suggestedFilename: () => 'boarding-pass.pdf',
+        url: () => 'blob:https://example.com/0f1e',
+        saveAs: async (filePath) => { await fs.writeFile(filePath, '%PDF-1.4 pass'); },
+        failure: async () => null,
+      });
+
+      const [record] = tabState.downloads;
+      expect(record).toMatchObject({ state: 'completed', failure: null, bytes: 13, mimeType: 'application/pdf' });
+      await expect(fs.readFile(record.filePath, 'utf8')).resolves.toBe('%PDF-1.4 pass');
+      await clearTabDownloads(tabState);
+    });
+
+    test('falls back to reading the blob in the page when the save fails', async () => {
+      const tabState = blobTab();
+      tabState.page.evaluate = async () => ({ dataBase64: Buffer.from('from page').toString('base64'), mimeType: 'text/plain' });
+      attachDownloadListener(tabState, 'tab-1', () => {});
+      await tabState.handler({
+        suggestedFilename: () => 'note.txt',
+        url: () => 'blob:https://example.com/9a8b',
+        saveAs: async () => { throw new Error('save unavailable'); },
+        failure: async () => null,
+      });
+
+      const [record] = tabState.downloads;
+      expect(record).toMatchObject({ state: 'completed', bytes: 9, mimeType: 'text/plain' });
+      await expect(fs.readFile(record.filePath, 'utf8')).resolves.toBe('from page');
+      await clearTabDownloads(tabState);
+    });
+  });
+
   describe('download failure cleanup', () => {
     test('removes persisted artifact when download reports failure', async () => {
       let handler;
@@ -180,7 +225,7 @@ describe('lib/downloads', () => {
         failure: 'download canceled',
         filePath: null,
       });
-      await expect(readDownloadContent(tabState, downloadId, '')).resolves.toBeNull();
+      await expect(openDownloadContent(tabState, downloadId, '')).resolves.toBeNull();
     });
   });
 
@@ -296,9 +341,22 @@ describe('lib/downloads', () => {
       await fs.mkdir(DOWNLOAD_ROOT, { recursive: true });
       await fs.writeFile(tmpFile, Buffer.from('raw bytes'));
       const tabState = { downloads: [{ id: downloadId, owner: 'alice', state: 'completed', filePath: tmpFile, createdAt: new Date().toISOString() }] };
-      await expect(readDownloadContent(tabState, downloadId, 'bob')).resolves.toBeNull();
+      await expect(openDownloadContent(tabState, downloadId, 'bob')).resolves.toBeNull();
+      const result = await openDownloadContent(tabState, downloadId, 'alice');
+      expect((await result.fileHandle.readFile()).toString()).toBe('raw bytes');
+      await result.fileHandle.close();
+      await fs.unlink(tmpFile);
+    });
+
+
+    test('keeps the buffered readDownloadContent helper compatible', async () => {
+      const downloadId = `compat-${Date.now()}-${Math.random()}`;
+      const tmpFile = path.join(DOWNLOAD_ROOT, `${downloadId}.bin`);
+      await fs.mkdir(DOWNLOAD_ROOT, { recursive: true, mode: 0o700 });
+      await fs.writeFile(tmpFile, Buffer.from('legacy bytes'));
+      const tabState = { downloads: [{ id: downloadId, owner: 'alice', state: 'completed', filePath: tmpFile, createdAt: new Date().toISOString() }] };
       const result = await readDownloadContent(tabState, downloadId, 'alice');
-      expect(result.data.toString()).toBe('raw bytes');
+      expect(result.data.toString()).toBe('legacy bytes');
       await fs.unlink(tmpFile);
     });
 
@@ -315,9 +373,10 @@ describe('lib/downloads', () => {
 
       expect(download.tabId).toBe('tab-1');
       expect(download.state).toBe('completed');
-      await expect(readDownloadContent(tabState, download.id, 'bob')).resolves.toBeNull();
-      const result = await readDownloadContent(tabState, download.id, 'alice');
-      expect(result.data.toString()).toBe('%PDF-test');
+      await expect(openDownloadContent(tabState, download.id, 'bob')).resolves.toBeNull();
+      const result = await openDownloadContent(tabState, download.id, 'alice');
+      expect((await result.fileHandle.readFile()).toString()).toBe('%PDF-test');
+      await result.fileHandle.close();
       await clearTabDownloads(tabState);
     });
 

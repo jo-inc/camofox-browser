@@ -12,6 +12,22 @@ function createTestApp() {
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z4mQAAAAASUVORK5CYII=';
   
   // Simple pages for navigation tests
+  // A page with its own JavaScript state, as a web app has. Its title
+  // says whether an init script reached the page's own window before the page ran.
+  app.get('/pageGlobal', (req, res) => {
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Page Global</title></head>
+      <body>
+        <h1>Page global</h1>
+        <script>
+          window.appState = { user: 'ada' };
+          document.title = window.__initHook === 'installed' ? 'hooked' : 'plain';
+        </script>
+      </body></html>
+    `);
+  });
+
   app.get('/pageA', (req, res) => {
     res.send(`
       <!DOCTYPE html>
@@ -161,6 +177,34 @@ function createTestApp() {
         <p id="email">Email: ${email || ''}</p>
       </body></html>
     `);
+  });
+
+  // A form whose POST answers slower than a click's timeout: counts each
+  // submit per id, so a test can see whether the click submitted twice.
+  const slowSubmits = new Map();
+  app.get('/slow-form', (req, res) => {
+    const id = String(req.query.id || '');
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Slow Form</title></head>
+      <body>
+        <form method="post" action="/slow-submit?id=${encodeURIComponent(id)}">
+          <button type="submit" id="slowSubmit">Submit</button>
+        </form>
+      </body></html>
+    `);
+  });
+
+  app.post('/slow-submit', (req, res) => {
+    const id = String(req.query.id || '');
+    slowSubmits.set(id, (slowSubmits.get(id) || 0) + 1);
+    setTimeout(() => {
+      res.send('<!DOCTYPE html><html><head><title>Slow Submitted</title></head><body><h1>Slow Submitted</h1></body></html>');
+    }, 5000);
+  });
+
+  app.get('/slow-submit-count', (req, res) => {
+    res.json({ count: slowSubmits.get(String(req.query.id || '')) || 0 });
   });
 
   app.get('/structure', (req, res) => {
@@ -417,6 +461,25 @@ function createTestApp() {
           <a href="/large-page?page=3">3</a>
           <a href="/large-page?page=2">Next</a>
         </nav>
+      </body></html>
+    `);
+  });
+
+  // Element that appears late, plus one that is present but hidden (wait selector tests)
+  app.get('/late-element', (req, res) => {
+    const delay = Number(req.query.delay) || 1500;
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Late Element</title></head>
+      <body>
+        <h1>Late element</h1>
+        <div id="hidden-box" style="display:none">Hidden</div>
+        <script>setTimeout(() => {
+          const el = document.createElement('div');
+          el.id = 'late';
+          el.textContent = 'Arrived';
+          document.body.appendChild(el);
+        }, ${delay});</script>
       </body></html>
     `);
   });
