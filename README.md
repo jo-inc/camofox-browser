@@ -1,7 +1,7 @@
 <div align="center">
   <img src="fox.png" alt="camofox-browser" width="200" />
   <h1>camofox-browser</h1>
-  <p><strong>Anti-detection browser server for AI agents, powered by Camoufox</strong></p>
+  <p><strong>Anti-detection browser server for AI agents, powered by Camoucat (formerly Camoufox)</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
     <a href="https://github.com/jo-inc/camofox-browser/stargazers"><img src="https://img.shields.io/github/stars/jo-inc/camofox-browser" alt="GitHub stars" /></a>
@@ -9,11 +9,13 @@
     <a href="https://github.com/jo-inc/camofox-browser/commits"><img src="https://img.shields.io/github/last-commit/jo-inc/camofox-browser" alt="GitHub last commit" /></a>
   </p>
   <p>
-    Standing on the mighty shoulders of <a href="https://camoufox.com">Camoufox</a> - a Firefox fork with fingerprint spoofing at the C++ level.
+    Standing on the mighty shoulders of <a href="https://github.com/daijro/camoucat">Camoucat</a> (formerly <a href="https://camoufox.com">Camoufox</a>) - a Firefox fork with fingerprint spoofing at the C++ level.
   </p>
 </div>
 
 <br/>
+
+> **Camoufox is now Camoucat.** Mozilla sent a cease-and-desist asking the Camoufox project to change its name, so the engine is now [Camoucat](https://github.com/daijro/camoucat). camofox-browser keeps its name, its env vars and the `camoufox` npm package for compatibility. [Read why this is a mistake](https://x.com/pradeep24/status/2133337587708477762).
 
 > <a href="https://askjo.ai?ref=camofox"><img src="jo-logo.png" alt="Jo" width="80" height="80" align="left" /></a>
 >
@@ -766,7 +768,7 @@ The cookie import endpoint (`POST /sessions/:userId/cookies`) is gated behind `C
 
 ### Binary download
 
-The Camoufox browser engine (~1.3GB) is downloaded at `npm install` time by [`camoufox`](https://www.npmjs.com/package/camoufox), the official TypeScript launcher maintained by the [Camoufox project](https://camoufox.com) ([source](https://github.com/daijro/camoufox/tree/main/typescript)). It downloads the browser release the package is paired with from [official GitHub releases](https://github.com/daijro/camoufox/releases) and checks it against the sha256 digest GitHub publishes for the asset before unpacking. No custom download URLs, no URL shorteners, no raw IP addresses.
+The Camoucat browser engine (formerly Camoufox, ~1.3GB) is downloaded at `npm install` time by [`camoufox`](https://www.npmjs.com/package/camoufox), the official TypeScript launcher maintained by the [Camoucat project](https://github.com/daijro/camoucat) ([source](https://github.com/daijro/camoucat/tree/main/typescript)). It downloads the browser release the package is paired with from [official GitHub releases](https://github.com/daijro/camoucat/releases) and checks it against the sha256 digest GitHub publishes for the asset before unpacking. No custom download URLs, no URL shorteners, no raw IP addresses.
 
 ### Telemetry
 
@@ -801,7 +803,7 @@ npm install @askjo/camofox-browser
 
 ## Credits
 
-- [Camoufox](https://camoufox.com) - Firefox-based browser with C++ anti-detection
+- [Camoucat](https://github.com/daijro/camoucat) (formerly [Camoufox](https://camoufox.com)) - Firefox-based browser with C++ anti-detection
 - [Donate to Camoufox's original creator daijro](https://camoufox.com/about/)
 - [OpenClaw](https://openclaw.ai) - Open-source AI agent framework
 
