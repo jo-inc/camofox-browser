@@ -12,11 +12,11 @@
  * The request counts because a form POST whose response is slow commits no
  * URL until the response arrives.
  */
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, jest } from '@jest/globals';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import { createNavigationCheck } from '../../lib/click-navigation.js';
+import { createNavigationCheck, createClickNavigated } from '../../lib/click-navigation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverSrc = readFileSync(join(__dirname, '../../server.js'), 'utf8');
@@ -135,6 +135,48 @@ describe('createNavigationCheck: navigation requests', () => {
   });
 });
 
+describe('createClickNavigated', () => {
+  const timeoutError = () => new Error('locator.click: Timeout 3000ms exceeded.');
+
+  test('a timeout error waits for navigation and reports it', async () => {
+    const navigatedSinceClick = jest.fn(async () => true);
+    const log = jest.fn();
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
+    await expect(clickNavigated(timeoutError())).resolves.toBe(true);
+    expect(navigatedSinceClick).toHaveBeenCalledWith(1000);
+    expect(log).toHaveBeenCalledWith('info', 'click navigated despite a click error, not retrying', {
+      error: 'locator.click: Timeout 3000ms exceeded.',
+    });
+  });
+
+  test('a timeout error with no navigation is not treated as navigated', async () => {
+    const navigatedSinceClick = jest.fn(async () => false);
+    const log = jest.fn();
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
+    await expect(clickNavigated(timeoutError())).resolves.toBe(false);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  test('the wait is bounded by the remaining budget', async () => {
+    const navigatedSinceClick = jest.fn(async () => false);
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 300, jest.fn());
+    await clickNavigated(timeoutError());
+    expect(navigatedSinceClick).toHaveBeenCalledWith(300);
+  });
+
+  test.each([
+    ['intercepts pointer events', 'locator.click: Error: <div class="overlay"> intercepts pointer events'],
+    ['not visible', 'locator.click: Error: element is not visible'],
+  ])('a non-timeout click error (%s) does not wait', async (_label, message) => {
+    const navigatedSinceClick = jest.fn(async () => true);
+    const log = jest.fn();
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
+    await expect(clickNavigated(new Error(message))).resolves.toBe(false);
+    expect(navigatedSinceClick).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+  });
+});
+
 describe('/click handler wiring', () => {
   const start = serverSrc.indexOf('const doClick = async (locatorOrSelector, isLocator) => {');
   const body = serverSrc.slice(start, serverSrc.indexOf('\n      };', start));
@@ -156,7 +198,7 @@ describe('/click handler wiring', () => {
     expect(body).toMatch(/\} finally \{\s*navigatedSinceClick\.dispose\(\);\s*\}/);
   });
 
-  test('the wait is bounded by the remaining budget', () => {
-    expect(body).toMatch(/navigatedSinceClick\(Math\.min\(1000, remainingBudget\(\)\)\)/);
+  test('the navigation check is wrapped with the timeout-only gate', () => {
+    expect(body).toMatch(/createClickNavigated\(navigatedSinceClick, remainingBudget, log\)/);
   });
 });

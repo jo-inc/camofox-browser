@@ -73,7 +73,7 @@ import { cgroupMemory } from './lib/cgroup-memory.js';
 import { createKeepAlive, validKeepaliveMinutes, KEEPALIVE_DEFAULT_MINUTES, KEEPALIVE_MAX_MINUTES } from './lib/keepalive.js';
 import { snapshotOwnedBrowserProcesses, survivingOwnedBrowserProcesses, completedBrowserProfilePaths } from './lib/process-ownership.js';
 import { killWindowsProcessTree, refreshWindowsProcesses } from './lib/windows-processes.js';
-import { createNavigationCheck } from './lib/click-navigation.js';
+import { createNavigationCheck, createClickNavigated } from './lib/click-navigation.js';
 import { createClickFallbacks } from './lib/click-fallbacks.js';
 import {
   safePageUrl, urlDomain, hashIdentifier,
@@ -4939,11 +4939,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         }
         const click = async (options) => clickWithDownloadGuard(tabState, () => locator.click(options));
         const navigatedSinceClick = createNavigationCheck(tabState.page);
-        const clickNavigated = async (err) => {
-          if (!(await navigatedSinceClick(Math.min(1000, remainingBudget())))) return false;
-          log('info', 'click navigated despite a click error, not retrying', { error: err?.message?.slice(0, 120) });
-          return true;
-        };
+        const clickNavigated = createClickNavigated(navigatedSinceClick, remainingBudget, log);
         
         try {
           if (onGoogleSerp) {
