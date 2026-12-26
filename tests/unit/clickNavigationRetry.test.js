@@ -138,6 +138,63 @@ describe('createNavigationCheck: navigation requests', () => {
 describe('createClickNavigated', () => {
   const timeoutError = () => new Error('locator.click: Timeout 3000ms exceeded.');
 
+  // Real Playwright 1.62.1 messages captured against Camoufox 158.0.1-beta.41
+  // (ANSI color codes stripped).
+  const interceptedTimeout = () => new Error([
+    'locator.click: Timeout 1000ms exceeded.',
+    'Call log:',
+    "  - waiting for locator('#btn')",
+    '    - locator resolved to <button id="btn">Click</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is visible, enabled and stable',
+    '      - scrolling into view if needed',
+    '      - done scrolling',
+    '      - <div class="overlay"></div> intercepts pointer events',
+    '    - retrying click action',
+    '    - waiting 20ms',
+  ].join('\n'));
+
+  const notVisibleTimeout = () => new Error([
+    'locator.click: Timeout 1000ms exceeded.',
+    'Call log:',
+    "  - waiting for locator('#hidden')",
+    '    - locator resolved to <button id="hidden">Hidden</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not visible',
+    '    - retrying click action',
+    '    - waiting 20ms',
+  ].join('\n'));
+
+  const forceClickNotVisible = () => new Error([
+    'locator.click: Element is not visible',
+    'Call log:',
+    "  - waiting for locator('#hidden')",
+    '    - locator resolved to <button id="hidden">Hidden</button>',
+    '  - attempting click action',
+    '    - scrolling into view if needed',
+  ].join('\n'));
+
+  const slowNavigationTimeout = () => new Error([
+    'locator.click: Timeout 1000ms exceeded.',
+    'Call log:',
+    "  - waiting for locator('#slow')",
+    '    - locator resolved to <button id="slow">Slow</button>',
+    '  - attempting click action',
+    '    - waiting for element to be visible, enabled and stable',
+    '    - element is visible, enabled and stable',
+    '    - scrolling into view if needed',
+    '    - done scrolling',
+    '    - performing click action',
+    '    - click action done',
+    '    - waiting for scheduled navigations to finish',
+  ].join('\n'));
+
+  const executionContextDestroyed = () => new Error(
+    'locator.click: Error: Execution context was destroyed, most likely because of a navigation'
+  );
+
   test('a timeout error waits for navigation and reports it', async () => {
     const navigatedSinceClick = jest.fn(async () => true);
     const log = jest.fn();
@@ -165,15 +222,75 @@ describe('createClickNavigated', () => {
   });
 
   test.each([
-    ['intercepts pointer events', 'locator.click: Error: <div class="overlay"> intercepts pointer events'],
-    ['not visible', 'locator.click: Error: element is not visible'],
-  ])('a non-timeout click error (%s) does not wait', async (_label, message) => {
+    ['overlay intercepted (timeout-wrapped)', interceptedTimeout],
+    ['element not visible (timeout-wrapped)', notVisibleTimeout],
+    ['force click on a hidden element (non-timeout)', forceClickNotVisible],
+    ['strict mode violation', () => new Error("locator.click: Error: strict mode violation: locator('button') resolved to 2 elements:\n    1) <button id=\"a\">A</button>\n    2) <button id=\"b\">B</button>")],
+    ['missing locator', () => new Error("locator.click: Timeout 1000ms exceeded.\nCall log:\n  - waiting for locator('#missing')")],
+  ])('a click that was never dispatched (%s) does not wait', async (_label, makeError) => {
     const navigatedSinceClick = jest.fn(async () => true);
     const log = jest.fn();
     const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
-    await expect(clickNavigated(new Error(message))).resolves.toBe(false);
+    await expect(clickNavigated(makeError())).resolves.toBe(false);
     expect(navigatedSinceClick).not.toHaveBeenCalled();
     expect(log).not.toHaveBeenCalled();
+  });
+
+  test('a slow-navigation timeout waits for the navigation and reports it', async () => {
+    const page = fakePage('https://a.example/', { commitTo: 'https://b.example/', commitAfterMs: 400 });
+    const navigatedSinceClick = createNavigationCheck(page);
+    const log = jest.fn();
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
+    await expect(clickNavigated(slowNavigationTimeout())).resolves.toBe(true);
+    expect(page.waits).toEqual([{ timeout: 1000, waitUntil: 'commit' }]);
+    expect(log).toHaveBeenCalledWith('info', 'click navigated despite a click error, not retrying', {
+      error: slowNavigationTimeout().message.slice(0, 120),
+    });
+  });
+
+  test('a non-timeout navigation error with a changed URL counts as navigated', async () => {
+    const page = fakePage('https://a.example/');
+    const navigatedSinceClick = createNavigationCheck(page);
+    page.current = 'https://b.example/';
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, jest.fn());
+    await expect(clickNavigated(executionContextDestroyed())).resolves.toBe(true);
+    expect(page.waits).toHaveLength(0);
+  });
+
+  test('a non-timeout navigation error with no navigation is not treated as navigated', async () => {
+    const navigatedSinceClick = jest.fn(async () => false);
+    const log = jest.fn();
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, log);
+    await expect(clickNavigated(executionContextDestroyed())).resolves.toBe(false);
+    expect(navigatedSinceClick).toHaveBeenCalledWith(1000);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  test('a click that was hidden at first and then dispatched still waits for its navigation', async () => {
+    // The call log keeps earlier retry lines: "element is not visible" appears
+    // before "click action done", so the dispatch marker must win.
+    const message = [
+      'locator.click: Timeout 1500ms exceeded.',
+      'Call log:',
+      "  - waiting for locator('#late')",
+      '    - locator resolved to <button id="late">Late</button>',
+      '  - attempting click action',
+      '    2 × waiting for element to be visible, enabled and stable',
+      '      - element is not visible',
+      '    - retrying click action',
+      '    - waiting 20ms',
+      '    - waiting for element to be visible, enabled and stable',
+      '    - element is visible, enabled and stable',
+      '    - scrolling into view if needed',
+      '    - done scrolling',
+      '    - performing click action',
+      '    - click action done',
+      '    - waiting for scheduled navigations to finish',
+    ].join('\n');
+    const navigatedSinceClick = jest.fn(async () => true);
+    const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, jest.fn());
+    await expect(clickNavigated(new Error(message))).resolves.toBe(true);
+    expect(navigatedSinceClick).toHaveBeenCalledWith(1000);
   });
 });
 
@@ -198,7 +315,7 @@ describe('/click handler wiring', () => {
     expect(body).toMatch(/\} finally \{\s*navigatedSinceClick\.dispose\(\);\s*\}/);
   });
 
-  test('the navigation check is wrapped with the timeout-only gate', () => {
+  test('the navigation check is wrapped with the dispatch gate', () => {
     expect(body).toMatch(/createClickNavigated\(navigatedSinceClick, remainingBudget, log\)/);
   });
 });
