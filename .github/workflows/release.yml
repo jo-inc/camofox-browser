@@ -1,0 +1,198 @@
+name: Release prep
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Expected release version (e.g. 1.20.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-prep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Verify version consistency
+        id: versions
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('fs');
+          const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+          const expected = read('package.json').version;
+          const mcpLock = read('mcp/package-lock.json');
+          const checks = [
+            ['package.json', expected],
+            ['mcp/package.json', read('mcp/package.json').version],
+            ['openclaw.plugin.json', read('openclaw.plugin.json').version],
+            ['openapi.json info.version', read('openapi.json').info?.version],
+            ['mcp/package-lock.json version', mcpLock.version],
+            ['mcp/package-lock.json packages[""].version', mcpLock.packages?.['']?.version],
+          ];
+          const input = (process.env.INPUT_VERSION || '').trim();
+          if (input) checks.push(['workflow_dispatch input version', input]);
+          const mismatches = checks.filter(([, actual]) => actual !== expected);
+          for (const [name, actual] of checks) {
+            console.log(`${actual === expected ? 'ok      ' : 'MISMATCH'} ${name}: ${actual ?? '(missing)'} (expected ${expected})`);
+          }
+          if (mismatches.length) {
+            for (const [name, actual] of mismatches) {
+              console.log(`::error title=Version mismatch::${name} is ${actual ?? '(missing)'} but package.json is ${expected}`);
+            }
+            process.exit(1);
+          }
+          console.log(`All release metadata is at ${expected}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${expected}\n`);
+          NODE
+
+      - name: Install dependencies
+        id: install
+        run: npm ci --ignore-scripts
+
+      - name: Build plugin
+        id: build
+        run: npm run build
+
+      - name: Verify and audit standalone MCP package
+        id: mcp
+        run: |
+          npm run test:mcp
+          npm audit --prefix mcp --omit=dev
+
+      - name: Verify openapi.json is current
+        id: openapi
+        run: |
+          npm run generate-openapi
+          git diff --exit-code openapi.json
+
+      - name: Verify npm package contents
+        id: pack
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const { execFileSync } = require('child_process');
+          const pack = (cwd) => {
+            const out = execFileSync('npm', ['pack', '--dry-run', '--json'], { cwd, encoding: 'utf8' });
+            return Object.values(JSON.parse(out))[0];
+          };
+          const assertFiles = (label, files, expected) => {
+            const present = new Set(files.map((f) => f.path));
+            const missing = expected.filter((f) => !present.has(f));
+            console.log(`${label}: ${present.size} files`);
+            if (missing.length) {
+              for (const f of missing) console.log(`::error title=Missing from ${label} tarball::${f}`);
+              throw new Error(`${label} tarball is missing: ${missing.join(', ')}`);
+            }
+            console.log(`  all ${expected.length} expected files present`);
+          };
+          const root = pack('.');
+          assertFiles('root package', root.files, [
+            'package.json', 'README.md', 'LICENSE',
+            'server.js', 'plugin.js', 'openclaw.plugin.json', 'camofox.config.json',
+            'bin/camofox-browser.js', 'postinstall.js',
+            'lib/config.js', 'lib/launcher.js', 'lib/openapi.js', 'lib/mcp-tool-contracts.mjs',
+            'mcp/server.mjs', 'mcp/package.json',
+            'mcp/lib/config.mjs', 'mcp/lib/cookies.mjs', 'mcp/lib/plugin-tools.mjs', 'mcp/lib/tool-contracts.mjs',
+            'plugins/persistence/index.js', 'plugins/vnc/index.js', 'plugins/vnc/plugin.json',
+            'plugins/youtube/index.js', 'plugins/youtube/youtube.js',
+          ]);
+          const mcp = pack('mcp');
+          assertFiles('mcp package', mcp.files, [
+            'package.json', 'README.md', 'server.mjs',
+            'lib/config.mjs', 'lib/cookies.mjs', 'lib/plugin-tools.mjs', 'lib/tool-contracts.mjs',
+          ]);
+          NODE
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build Docker image (linux/amd64, linux/arm64)
+        id: docker_build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ci
+          platforms: linux/amd64,linux/arm64
+          push: false
+
+      - name: Build Docker image for smoke test (linux/amd64)
+        id: docker_load
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ci
+          platforms: linux/amd64
+          load: true
+          tags: camofox-browser:release-smoke
+
+      - name: Smoke-test the Docker image
+        id: smoke
+        run: ./scripts/smoke-docker.sh camofox-browser:release-smoke
+
+      - name: Write job summary
+        if: always()
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+          VERSIONS_OUTCOME: ${{ steps.versions.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          MCP_OUTCOME: ${{ steps.mcp.outcome }}
+          OPENAPI_OUTCOME: ${{ steps.openapi.outcome }}
+          PACK_OUTCOME: ${{ steps.pack.outcome }}
+          DOCKER_BUILD_OUTCOME: ${{ steps.docker_build.outcome }}
+          DOCKER_LOAD_OUTCOME: ${{ steps.docker_load.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const fs = require('fs');
+          const result = (outcome) => {
+            if (outcome === 'success') return '✅ pass';
+            if (outcome === 'skipped') return '⏭️ skipped';
+            if (outcome === 'cancelled') return '⏹️ cancelled';
+            return '❌ fail';
+          };
+          const rows = [
+            ['Version consistency', process.env.VERSIONS_OUTCOME],
+            ['Install (npm ci --ignore-scripts)', process.env.INSTALL_OUTCOME],
+            ['Build (npm run build)', process.env.BUILD_OUTCOME],
+            ['MCP tests + audit', process.env.MCP_OUTCOME],
+            ['openapi.json current', process.env.OPENAPI_OUTCOME],
+            ['npm pack contents', process.env.PACK_OUTCOME],
+            ['Docker build (amd64 + arm64)', process.env.DOCKER_BUILD_OUTCOME],
+            ['Docker build (amd64, loaded)', process.env.DOCKER_LOAD_OUTCOME],
+            ['Docker smoke test', process.env.SMOKE_OUTCOME],
+          ];
+          const lines = [
+            '## Release prep',
+            '',
+            `**Version:** ${process.env.VERSION || '(not verified)'}`,
+            '',
+            '| Area | Result |',
+            '| --- | --- |',
+            ...rows.map(([area, outcome]) => `| ${area} | ${result(outcome)} |`),
+            '',
+          ];
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
+          console.log(lines.join('\n'));
+          NODE
