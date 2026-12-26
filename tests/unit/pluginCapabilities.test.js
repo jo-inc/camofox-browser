@@ -1,5 +1,11 @@
 import { describe, expect, test } from '@jest/globals';
-import { createVirtualDisplayRegistry, virtualDisplayServerEnv } from '../../lib/plugin-capabilities.js';
+import { VirtualDisplay } from 'camoufox/dist/virtdisplay.js';
+import { Screen, generateFingerprint, fromFpgen, clampWindowDimensions } from 'camoufox/dist/fingerprints.js';
+import {
+  createVirtualDisplayRegistry,
+  virtualDisplayScreen,
+  virtualDisplayServerEnv,
+} from '../../lib/plugin-capabilities.js';
 
 describe('virtual display plugin capability', () => {
   test('uses the registered plugin provider instead of the default provider', () => {
@@ -54,5 +60,30 @@ describe('virtualDisplayServerEnv', () => {
       __GLX_VENDOR_LIBRARY_NAME: 'mesa',
       LIBGL_ALWAYS_SOFTWARE: '1',
     });
+  });
+});
+
+describe('fingerprint screen on a virtual display', () => {
+  class SizedDisplay extends VirtualDisplay {
+    get xvfbArgs() {
+      const args = [...super.xvfbArgs];
+      args[args.indexOf('-screen') + 2] = '1920x1080x24';
+      return args;
+    }
+  }
+
+  test('reads the cap from the Xvfb screen argument', () => {
+    expect(virtualDisplayScreen(new SizedDisplay())).toEqual({ maxWidth: 1920, maxHeight: 1080 });
+  });
+
+  test('keeps every generated Linux window within the display', () => {
+    const screen = virtualDisplayScreen(new SizedDisplay());
+    for (let i = 0; i < 50; i++) {
+      const fp = generateFingerprint({ screen: new Screen(screen), os: 'linux' });
+      const config = fromFpgen(fp, '158.0');
+      clampWindowDimensions(config);
+      expect(config['window.outerWidth']).toBeLessThanOrEqual(screen.maxWidth);
+      expect(config['window.outerHeight']).toBeLessThanOrEqual(screen.maxHeight);
+    }
   });
 });

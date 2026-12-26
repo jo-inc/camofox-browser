@@ -66,7 +66,7 @@ import { initSentry, captureException as sentryCaptureException, setupExpressErr
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
-import { createVirtualDisplayRegistry, virtualDisplayServerEnv } from './lib/plugin-capabilities.js';
+import { createVirtualDisplayRegistry, virtualDisplayServerEnv, virtualDisplayScreen } from './lib/plugin-capabilities.js';
 import { killProcessIds } from './lib/browser-processes.js';
 import { createHealthProbe } from './lib/health-probe.js';
 import { cgroupMemory } from './lib/cgroup-memory.js';
@@ -1086,7 +1086,8 @@ function getTotalTabCount() {
 // Virtual display for WebGL support and anti-detection.
 // Xvfb gives Firefox a real X display with GLX, enabling software-rendered WebGL
 // via Mesa llvmpipe. Without this, WebGL returns "no context" -- a massive bot signal.
-const DEFAULT_VIRTUAL_DISPLAY_RESOLUTION = '1280x720x24';
+// The fingerprint screen is capped at this size; the Linux fingerprint pool has no screen within 1280x720.
+const DEFAULT_VIRTUAL_DISPLAY_RESOLUTION = '1920x1080x24';
 
 class DefaultVirtualDisplay extends VirtualDisplay {
   serverEnv() {
@@ -1387,6 +1388,7 @@ async function launchBrowserInstance() {
         locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
         virtual_display: vdDisplay,
         main_world_eval: true,
+        screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
         exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
         // Popups become managed tabs (see the page 'popup' handler), so a
         // scripted target=_blank click must open one. Camoufox builds up to
