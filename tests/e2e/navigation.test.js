@@ -56,12 +56,17 @@ describe('Navigation', () => {
       const { tabId: existingTabId } = await client.createTab(`${testSiteUrl}/pageA`);
       const { tabId } = await client.createTab();
 
-      await expect(client.request(
+      const navErr = await client.request(
         'POST',
         `/tabs/${tabId}/navigate`,
         { userId: client.userId, url: `${testSiteUrl}/slow-navigation` },
         { timeout: 45000 },
-      )).rejects.toMatchObject({ status: 500 });
+      ).then(() => { throw new Error('expected slow navigation to reject'); }, (err) => err);
+      // The route deadline can surface as a plain timeout (500) or, when the abort
+      // carries NS_BINDING_ABORTED, as a navigation race (409); both mean the
+      // navigation did not succeed.
+      expect([500, 409]).toContain(navErr.status);
+      if (navErr.status === 409) expect(navErr.data).toMatchObject({ code: 'navigation_race' });
 
       const existingTabSnapshot = await client.getSnapshot(existingTabId);
       expect(existingTabSnapshot.snapshot).toContain('Welcome to Page A');
