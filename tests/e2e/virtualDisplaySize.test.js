@@ -47,7 +47,7 @@ async function waitForServer(port) {
 
 describeLinux('the virtual display has the size camofox asks for', () => {
   const cases = [
-    ['the default display', {}, '1280x720x24'],
+    ['the default display', {}, '1920x1080x24'],
     ['the VNC plugin display', { ENABLE_VNC: '1', VNC_RESOLUTION: '1920x1080' }, '1920x1080x24'],
   ];
 
