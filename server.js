@@ -66,7 +66,7 @@ import { initSentry, captureException as sentryCaptureException, setupExpressErr
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
-import { createVirtualDisplayRegistry } from './lib/plugin-capabilities.js';
+import { createVirtualDisplayRegistry, virtualDisplayServerEnv } from './lib/plugin-capabilities.js';
 import { killProcessIds } from './lib/browser-processes.js';
 import { createHealthProbe } from './lib/health-probe.js';
 import { cgroupMemory } from './lib/cgroup-memory.js';
@@ -1089,6 +1089,10 @@ function getTotalTabCount() {
 const DEFAULT_VIRTUAL_DISPLAY_RESOLUTION = '1280x720x24';
 
 class DefaultVirtualDisplay extends VirtualDisplay {
+  serverEnv() {
+    return virtualDisplayServerEnv();
+  }
+
   get xvfbArgs() {
     const args = super.xvfbArgs;
     const idx = args.indexOf('0');

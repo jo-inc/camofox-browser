@@ -48,6 +48,7 @@
 import { resolveVncConfig, startWatcher } from './vnc-launcher.js';
 import { requireAuth } from '../../lib/auth.js';
 import { removeXvfbDisplayFiles } from '../../lib/tmp-cleanup.js';
+import { virtualDisplayServerEnv } from '../../lib/plugin-capabilities.js';
 
 const OPERATOR_ONLY = 'operator tooling for interactive login, not an agent action';
 
@@ -74,6 +75,10 @@ export async function register(app, ctx, pluginConfig = {}) {
   const { resolution } = vncConfig;
 
   class VncVirtualDisplay extends VirtualDisplay {
+    serverEnv() {
+      return virtualDisplayServerEnv();
+    }
+
     get xvfbArgs() {
       const args = super.xvfbArgs;
       const idx = args.indexOf('0');
