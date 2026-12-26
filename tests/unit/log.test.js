@@ -15,8 +15,17 @@ describe('formatLogLine', () => {
   });
 
   test('fields override nothing they should not', () => {
-    const parsed = JSON.parse(formatLogLine('warn', 'slow', { msg: 'ignored-key-collision' }));
+    const parsed = JSON.parse(formatLogLine('warn', 'slow', {
+      msg: 'ignored-key-collision',
+      level: 'error',
+      ts: 'not-a-timestamp',
+      detail: 'kept',
+    }));
+    expect(parsed.msg).toBe('slow');
     expect(parsed.level).toBe('warn');
+    expect(parsed.ts).not.toBe('not-a-timestamp');
+    expect(typeof parsed.ts).toBe('string');
+    expect(parsed.detail).toBe('kept');
   });
 
   test('never spans more than one line, whatever the message contains', () => {
