@@ -1,4 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, test } from '@jest/globals';
+import { INSTALL_DIR } from 'camoufox';
 import { VirtualDisplay } from 'camoufox/dist/virtdisplay.js';
 import { Screen, generateFingerprint, fromFpgen, clampWindowDimensions } from 'camoufox/dist/fingerprints.js';
 import {
@@ -63,6 +66,9 @@ describe('virtualDisplayServerEnv', () => {
   });
 });
 
+const fpgenModelDir = process.env.CAMOUFOX_FPGEN_DATA || path.join(INSTALL_DIR, 'fpgen');
+const testWithModel = fs.existsSync(path.join(fpgenModelDir, 'values.dat')) ? test : test.skip;
+
 describe('fingerprint screen on a virtual display', () => {
   class SizedDisplay extends VirtualDisplay {
     get xvfbArgs() {
@@ -76,7 +82,15 @@ describe('fingerprint screen on a virtual display', () => {
     expect(virtualDisplayScreen(new SizedDisplay())).toEqual({ maxWidth: 1920, maxHeight: 1080 });
   });
 
-  test('keeps every generated Linux window within the display', () => {
+  test('returns undefined for missing args or the 1x1 placeholder screen', () => {
+    expect(virtualDisplayScreen({})).toBeUndefined();
+    expect(virtualDisplayScreen({ xvfbArgs: ['-ac'] })).toBeUndefined();
+    expect(virtualDisplayScreen({ xvfbArgs: ['-screen', '0', '1x1x24'] })).toBeUndefined();
+    expect(virtualDisplayScreen({ xvfbArgs: ['-screen', '0', 'garbage'] })).toBeUndefined();
+    expect(virtualDisplayScreen(new VirtualDisplay())).toBeUndefined();
+  });
+
+  testWithModel('keeps every generated Linux window within the display', () => {
     const screen = virtualDisplayScreen(new SizedDisplay());
     for (let i = 0; i < 50; i++) {
       const fp = generateFingerprint({ screen: new Screen(screen), os: 'linux' });
