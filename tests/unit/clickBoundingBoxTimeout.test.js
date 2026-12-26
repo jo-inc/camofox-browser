@@ -25,6 +25,7 @@ import { dirname, join } from 'path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverSrc = readFileSync(join(__dirname, '../../server.js'), 'utf8');
+const fallbackSrc = readFileSync(join(__dirname, '../../lib/click-fallbacks.js'), 'utf8');
 
 // Mirror of isTimeoutError from server.js (kept in sync; see navigationTimeout.test.js)
 function isTimeoutError(err) {
@@ -43,15 +44,15 @@ describe('/click mouse-sequence boundingBox bounding', () => {
     test('boundingBox in the mouse-sequence fallback is called with an explicit timeout', () => {
       // Any bare `locator.boundingBox()` (no options) inside server.js would
       // reintroduce the 30s default-timeout hang.
-      const bare = serverSrc.match(/\.boundingBox\(\s*\)/g) || [];
+      const bare = (serverSrc + fallbackSrc).match(/\.boundingBox\(\s*\)/g) || [];
       expect(bare).toHaveLength(0);
-      expect(serverSrc).toMatch(/\.boundingBox\(\{\s*timeout:\s*bboxTimeout\s*\}\)/);
+      expect(fallbackSrc).toMatch(/\.boundingBox\(\{\s*timeout:\s*bboxTimeout\s*\}\)/);
     });
 
     test('detached-element error carries statusCode 422', () => {
-      const idx = serverSrc.indexOf('Element not actionable: no bounding box within');
+      const idx = fallbackSrc.indexOf('Element not actionable: no bounding box within');
       expect(idx).toBeGreaterThan(-1);
-      const surrounding = serverSrc.slice(idx, idx + 400);
+      const surrounding = fallbackSrc.slice(idx, idx + 400);
       expect(surrounding).toMatch(/statusCode = 422/);
     });
   });

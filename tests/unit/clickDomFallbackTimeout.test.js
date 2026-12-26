@@ -17,13 +17,14 @@ import { dirname, join } from 'path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverSrc = readFileSync(join(__dirname, '../../server.js'), 'utf8');
+const fallbackSrc = readFileSync(join(__dirname, '../../lib/click-fallbacks.js'), 'utf8');
 
 function dispatchDomClickSource() {
-  const start = serverSrc.indexOf('const dispatchDomClick = async (locator) => {');
+  const start = fallbackSrc.indexOf('const dispatchDomClick = async (locator) => {');
   expect(start).toBeGreaterThan(-1);
-  const end = serverSrc.indexOf('\n      };', start);
+  const end = fallbackSrc.indexOf('\n  };', start);
   expect(end).toBeGreaterThan(start);
-  return serverSrc.slice(start, end);
+  return fallbackSrc.slice(start, end);
 }
 
 describe('/click DOM-click fallback evaluate bounding', () => {
@@ -34,10 +35,14 @@ describe('/click DOM-click fallback evaluate bounding', () => {
   });
 
   test('a failed DOM click still falls through to the mouse sequence', () => {
-    const start = serverSrc.indexOf('const recoverForceClickFailure = async (locator) => {');
+    const start = fallbackSrc.indexOf('const recoverForceClickFailure = async (locator) => {');
     expect(start).toBeGreaterThan(-1);
-    const body = serverSrc.slice(start, start + 400);
+    const body = fallbackSrc.slice(start, start + 400);
     expect(body).toMatch(/await dispatchDomClick\(locator\);\s*\} catch \(domErr\) \{/);
     expect(body).toMatch(/await dispatchMouseSequence\(locator\);/);
+  });
+
+  test('the click handler wires the fallbacks to the tab page, budget, log and withTimeout', () => {
+    expect(serverSrc).toMatch(/createClickFallbacks\(\{\s*page: tabState\.page,\s*remainingBudget,\s*log,\s*withTimeout,\s*\}\)/);
   });
 });
