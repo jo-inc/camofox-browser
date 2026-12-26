@@ -249,8 +249,9 @@
     "body-parser": "2.4.0",
     "undici": "8.12.4",
     "zod": "4.6.7",
-    "glob": "14.0.4",
-    "minimatch": "11.0.5",
+    "cross-spawn": "7.1.2",
+    "glob": "14.0.9",
+    "minimatch": "11.0.27",
     "@hono/node-server": "2.1.6"
   },
   "bin": {

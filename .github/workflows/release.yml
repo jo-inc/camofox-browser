@@ -78,6 +78,10 @@ jobs:
           npm run test:mcp
           npm audit --prefix mcp --omit=dev
 
+      - name: Audit production dependencies
+        id: audit
+        run: npm audit --omit=dev
+
       - name: Verify openapi.json is current
         id: openapi
         run: |
@@ -158,6 +162,7 @@ jobs:
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           MCP_OUTCOME: ${{ steps.mcp.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
           OPENAPI_OUTCOME: ${{ steps.openapi.outcome }}
           PACK_OUTCOME: ${{ steps.pack.outcome }}
           DOCKER_BUILD_OUTCOME: ${{ steps.docker_build.outcome }}
@@ -177,6 +182,7 @@ jobs:
             ['Install (npm ci --ignore-scripts)', process.env.INSTALL_OUTCOME],
             ['Build (npm run build)', process.env.BUILD_OUTCOME],
             ['MCP tests + audit', process.env.MCP_OUTCOME],
+            ['Root production audit', process.env.AUDIT_OUTCOME],
             ['openapi.json current', process.env.OPENAPI_OUTCOME],
             ['npm pack contents', process.env.PACK_OUTCOME],
             ['Docker build (amd64 + arm64)', process.env.DOCKER_BUILD_OUTCOME],
