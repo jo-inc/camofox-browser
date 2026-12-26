@@ -30,6 +30,7 @@
 
 import fs from 'node:fs/promises';
 import {
+  DEFAULT_STORAGE_STATE_TIMEOUT_MS,
   getUserPersistencePaths,
   loadPersistedStorageState,
   persistStorageState,
@@ -64,6 +65,12 @@ export async function register(app, ctx, pluginConfig = {}) {
   // IndexedDB capture is opt-in because it may persist large amounts of
   // application data and make checkpoints significantly slower.
   const indexedDB = pluginConfig.indexedDB === true;
+  const checkpointTimeoutMs =
+    typeof pluginConfig.checkpointTimeoutMs === 'number' &&
+    Number.isFinite(pluginConfig.checkpointTimeoutMs) &&
+    pluginConfig.checkpointTimeoutMs > 0
+      ? pluginConfig.checkpointTimeoutMs
+      : DEFAULT_STORAGE_STATE_TIMEOUT_MS;
   ctx.persistenceStorageStateOptions = indexedDB ? { indexedDB: true } : undefined;
 
   const logger = {
@@ -94,6 +101,7 @@ export async function register(app, ctx, pluginConfig = {}) {
         storageState,
         logger,
         indexedDB,
+        timeoutMs: checkpointTimeoutMs,
       });
       if (result.persisted) {
         log('info', 'storage state persisted', { userId, reason, path: result.storageStatePath });
@@ -163,7 +171,9 @@ export async function register(app, ctx, pluginConfig = {}) {
       if (reason !== 'storage_reset') {
         await checkpoint(userId, context, reason).catch(() => {});
       }
-      activeSessions.delete(userId);
+      if (activeSessions.get(userId) === context) {
+        activeSessions.delete(userId);
+      }
     }
   });
 
