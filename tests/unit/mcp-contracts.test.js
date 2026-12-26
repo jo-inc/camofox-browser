@@ -119,6 +119,7 @@ describe('TOOL_DEFS', () => {
     const schema = TOOL_DEFS.find((t) => t.name === 'camofox_type').inputSchema;
     expect(schema.properties.mode.enum).toEqual(['fill', 'keyboard']);
     expect(schema.properties.delay.type).toBe('number');
+    expect(schema.properties.delay.minimum).toBe(0);
     expect(schema.required).toEqual(['tabId', 'text']);
   });
 
