@@ -41,7 +41,6 @@ export function register(app, ctx) {
       session.lastAccess = Date.now();
 
       const { tabState } = found;
-      tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
 
       // The idle reapers spare a tab whose evaluating set holds a live deadline, as for core evaluate.
       const run = () => {
@@ -53,6 +52,7 @@ export function register(app, ctx) {
       if (!started) {
         return res.status(429).json({ error: 'Too many running evaluate jobs for this user', code: 'too_many_jobs' });
       }
+      tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
       const { jobId, job } = started;
       events.emit('tab:evaluate', { userId, tabId: req.params.tabId, expression });
       job.settled.then(() => {

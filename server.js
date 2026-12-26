@@ -140,7 +140,7 @@ const {
 const app = express();
 const globalJsonParser = express.json({ limit: '100kb' });
 app.use((req, res, next) => {
-  if (req.method === 'POST' && /^\/tabs\/[^/]+\/evaluate$/.test(req.path)) {
+  if (req.method === 'POST' && /^\/tabs\/[^/]+\/(evaluate|evaluate-async)$/.test(req.path)) {
     return next();
   }
   return globalJsonParser(req, res, next);

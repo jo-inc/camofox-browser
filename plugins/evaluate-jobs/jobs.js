@@ -5,6 +5,7 @@ export const TIMEOUT_MAX_MS = 15 * 60 * 1000;
 export const WAIT_MAX_MS = 120000;
 export const JOB_TTL_MS = 15 * 60 * 1000;
 export const MAX_RUNNING_PER_USER = 10;
+export const MAX_FINISHED_PER_USER = 100;
 
 class JobTimeoutError extends Error {}
 
@@ -31,13 +32,25 @@ export function parseWaitMs(value) {
 
 // Jobs live in memory only, scoped to the tab and user that started them, and are dropped
 // ttlMs after they finish. A server restart loses them, as it loses the tabs they ran in.
-export function createJobStore({ ttlMs = JOB_TTL_MS, maxRunningPerUser = MAX_RUNNING_PER_USER, now = Date.now } = {}) {
+export function createJobStore({ ttlMs = JOB_TTL_MS, maxRunningPerUser = MAX_RUNNING_PER_USER, maxFinishedPerUser = MAX_FINISHED_PER_USER, now = Date.now } = {}) {
   const jobs = new Map();
 
   function runningFor(userId) {
     let count = 0;
     for (const job of jobs.values()) if (job.userId === userId && job.state === 'running') count++;
     return count;
+  }
+
+  function pruneFinished(userId) {
+    const finished = [];
+    for (const [jobId, job] of jobs) {
+      if (job.userId === userId && job.state !== 'running') finished.push([jobId, job]);
+    }
+    finished.sort((a, b) => a[1].finishedAt - b[1].finishedAt);
+    while (finished.length > maxFinishedPerUser) {
+      const [oldestId] = finished.shift();
+      jobs.delete(oldestId);
+    }
   }
 
   function start({ userId, tabId, timeoutMs, run }) {
@@ -56,6 +69,7 @@ export function createJobStore({ ttlMs = JOB_TTL_MS, maxRunningPerUser = MAX_RUN
       .finally(() => {
         clearTimeout(timer);
         job.finishedAt = now();
+        pruneFinished(job.userId);
         setTimeout(() => jobs.delete(jobId), ttlMs).unref?.();
       });
     jobs.set(jobId, job);

@@ -96,6 +96,39 @@ describe('job store', () => {
     expect(store.runningFor('u1')).toBe(2);
   });
 
+  test('keeps at most maxFinishedPerUser finished jobs per user, dropping the oldest', async () => {
+    let clock = 1000;
+    const store = createJobStore({ maxFinishedPerUser: 2, now: () => clock });
+    const ids = [];
+    for (let i = 0; i < 3; i++) {
+      clock += 10;
+      const { jobId, job } = store.start({ ...owner, timeoutMs: 5000, run: () => i });
+      await job.settled;
+      ids.push(jobId);
+    }
+    expect(store.get(ids[0], owner)).toBeNull();
+    expect(store.get(ids[1], owner)).not.toBeNull();
+    expect(store.get(ids[2], owner)).not.toBeNull();
+    expect(store.size).toBe(2);
+
+    const other = store.start({ userId: 'u2', tabId: 't1', timeoutMs: 5000, run: () => 'x' });
+    await other.job.settled;
+    expect(store.get(other.jobId, { userId: 'u2', tabId: 't1' })).not.toBeNull();
+    expect(store.size).toBe(3);
+  });
+
+  test('running jobs do not count toward the finished-job cap', async () => {
+    const store = createJobStore({ maxFinishedPerUser: 1 });
+    const running = store.start({ ...owner, timeoutMs: 1000, run: () => new Promise(() => {}) });
+    const first = store.start({ ...owner, timeoutMs: 5000, run: () => 1 });
+    await first.job.settled;
+    const second = store.start({ ...owner, timeoutMs: 5000, run: () => 2 });
+    await second.job.settled;
+    expect(store.get(first.jobId, owner)).toBeNull();
+    expect(store.get(second.jobId, owner)).not.toBeNull();
+    expect(store.get(running.jobId, owner)).not.toBeNull();
+  });
+
   test('elapsedMs stops when the job finishes', async () => {
     let clock = 1000;
     const store = createJobStore({ now: () => clock });

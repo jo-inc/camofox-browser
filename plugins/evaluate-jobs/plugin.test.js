@@ -104,6 +104,12 @@ describe('evaluate-jobs routes (server)', () => {
     expect(status).toBe(404);
   });
 
+  test('accepts a body larger than the global 100kb JSON limit', async () => {
+    const { status, data } = await start({ userId: UNKNOWN_USER, expression: 'x'.repeat(150 * 1024) });
+    expect(status).toBe(404);
+    expect(data.error).toMatch(/Tab not found/);
+  });
+
   test('read rejects a missing userId or an out-of-range waitMs, and 404s an unknown job', async () => {
     expect((await read({})).status).toBe(400);
     const badWait = await read({ userId: UNKNOWN_USER, waitMs: '120001' });
@@ -229,5 +235,15 @@ describe('evaluate-jobs routes (fake ctx)', () => {
     expect((await startJob(routes, { userId: 'u1', expression: 'a', timeoutMs: 1000 })).status).toBe(202);
     const refused = await startJob(routes, { userId: 'u1', expression: 'b', timeoutMs: 1000 });
     expect(refused).toMatchObject({ status: 429, data: { code: 'too_many_jobs' } });
+  });
+
+  test('a refused job does not count as a tool call or reset the failure counters', async () => {
+    const { routes, tabState } = setup({ maxRunningPerUser: 1 });
+    expect((await startJob(routes, { userId: 'u1', expression: 'a', timeoutMs: 1000 })).status).toBe(202);
+    tabState.consecutiveTimeouts = 3;
+    tabState.consecutiveFailures = 2;
+    const refused = await startJob(routes, { userId: 'u1', expression: 'b', timeoutMs: 1000 });
+    expect(refused).toMatchObject({ status: 429, data: { code: 'too_many_jobs' } });
+    expect(tabState).toMatchObject({ toolCalls: 1, consecutiveTimeouts: 3, consecutiveFailures: 2 });
   });
 });
