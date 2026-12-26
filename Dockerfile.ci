@@ -83,6 +83,11 @@ RUN npm ci --omit=dev \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+# The camoufox package generates fingerprints from fpgen's model, which it would
+# otherwise download on the first launch. Importing camoufox first points fpgen
+# at ${XDG_CACHE_HOME}/camoufox/fpgen; ensureModel verifies the pinned sha256.
+RUN node --input-type=module -e "import 'camoufox'; import { ensureModel } from 'fpgen-js'; await ensureModel();"
+
 COPY server.js ./
 COPY camofox.config.json ./
 COPY lib/ ./lib/

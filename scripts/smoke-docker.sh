@@ -6,9 +6,9 @@
 # uBlock Origin addon, writable /opt/camoufox-cache), then drives a real browser
 # tab: POST /tabs -> evaluate document.title -> screenshot -> DELETE /tabs/:id.
 #
-# The first browser launch downloads the fpgen fingerprint model into
-# /opt/camoufox-cache/camoufox/fpgen (Dockerfile.ci does not bake it), so tab
-# creation is retried while the browser warms up.
+# The image bakes the fpgen fingerprint model into
+# /opt/camoufox-cache/camoufox/fpgen; the first browser launch still warms up
+# the browser, so tab creation is retried while it starts.
 #
 # Usage: scripts/smoke-docker.sh [image]
 #   image defaults to camofox-browser:release-smoke (or $SMOKE_IMAGE).
@@ -105,8 +105,8 @@ docker exec "$CONTAINER" sh -c 'for d in cookies uploads profiles traces; do tes
   || fail "/home/camofox/.camofox dirs are not writable by uid 1000"
 log "/home/camofox/.camofox/{cookies,uploads,profiles,traces} present and writable"
 
-# 3. Create a tab and navigate. The first launch downloads the fpgen model, so
-#    retry while the browser is warming up (503/504) or the connection resets.
+# 3. Create a tab and navigate. The first launch warms up the browser, so
+#    retry while it is starting (503/504) or the connection resets.
 create_tab() {
   local url="$1" body
   body=$(printf '{"userId":"%s","sessionKey":"%s","url":"%s"}' "$USER_ID" "$SESSION_KEY" "$url")

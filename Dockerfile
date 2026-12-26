@@ -144,8 +144,9 @@ EXPOSE 9377
 ENV HOME=/home/camofox
 # The node base image ships a "node" user at uid 1000; remove it so we can claim
 # uid 1000 for the camofox runtime user (primary group 0). The Camoufox cache is
-# included because camoufox-js downloads the default addons (uBlock Origin) into
-# it at launch; read-only, that fails with EACCES and the browser runs without it.
+# included because the camoufox package writes the fingerprint model, fontconfig
+# and GeoIP files there at launch; read-only, that fails with EACCES. Default
+# addons (uBlock Origin) ship inside the browser release beside the binary.
 RUN userdel -r node 2>/dev/null || true \
     && useradd -u 1000 -g 0 -m -d /home/camofox -s /usr/sbin/nologin camofox \
     && mkdir -p /home/camofox/.camofox/cookies \

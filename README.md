@@ -120,7 +120,7 @@ Default port is `9377`. See [Environment Variables](#environment-variables) for 
 >
 > **External Camoufox executable:** set `CAMOUFOX_EXECUTABLE=/path/to/camoufox-bin` before `npm install` and when starting the server to skip the bundled download and launch that executable. Compatibility aliases are `CAMOUFOX_EXECUTABLE_PATH` and `CAMOFOX_EXECUTABLE_PATH`. This is useful for NixOS paths such as `/nix/store/.../camoufox-bin`; the executable must come from a Camoufox bundle that includes `properties.json`, `version.json`, and `fontconfig/`.
 >
-> **Air-gapped or custom binary management:** prefer `CAMOUFOX_EXECUTABLE` when you already have a Camoufox bundle. Otherwise disable the auto-fetch with `npm install --ignore-scripts` (skips lifecycle scripts for *every* dependency -- bluntest option) or, more surgically, `npm install --omit=optional` plus a manual `npm run fetch-bin` (or `npx camoufox fetch`) step against your mirror. Note that `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install` no longer skips the Camoufox download (the postinstall sanitizes the env locally); use `--ignore-scripts` or `CAMOUFOX_EXECUTABLE` for that.
+> **Air-gapped or custom binary management:** prefer `CAMOUFOX_EXECUTABLE` when you already have a Camoufox bundle. Otherwise disable the auto-fetch with `npm install --ignore-scripts` (skips lifecycle scripts for *every* dependency -- bluntest option) or, more surgically, `npm install --omit=optional` plus a manual `npm run fetch-bin` (or `npx camoufox fetch`) step against your mirror. Note that `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install` no longer skips the Camoufox download (the postinstall sanitizes the env locally); use `--ignore-scripts` or `CAMOUFOX_EXECUTABLE` for that. The fingerprint model is downloaded on first launch when `CAMOUFOX_EXECUTABLE` is set (postinstall skips it along with the browser fetch), so air-gapped installs must provide it via `CAMOUFOX_FPGEN_DATA` or fetch it ahead of time (e.g. `node --input-type=module -e "import 'camoufox'; import { ensureModel } from 'fpgen-js'; await ensureModel();"`).
 
 ### Docker
 
@@ -340,9 +340,11 @@ curl -X POST http://localhost:9377/sessions/agent1/cookies \
 ```bash
 docker run -p 9377:9377 \
   -e CAMOFOX_API_KEY="your-generated-key" \
-  -v ~/.camofox/cookies:/home/node/.camofox/cookies:ro \
-  camofox-browser
+  -v ~/.camofox/cookies:/home/camofox/.camofox/cookies:ro \
+  ghcr.io/jo-inc/camofox-browser
 ```
+
+> **Upgrading from 1.19 or earlier:** the image now runs as uid 1000 (`camofox`) with its data directory at `/home/camofox/.camofox` (previously `/root/.camofox`). Existing deployments must `chown -R 1000:0` their data volume and move any bind mount from `/root/.camofox/...` to `/home/camofox/.camofox/...`.
 
 For Fly.io:
 ```bash
@@ -391,7 +393,7 @@ docker run -p 9377:9377 \
   -e PROXY_PORT=46040 \
   -e PROXY_USERNAME=myuser \
   -e PROXY_PASSWORD=mypass \
-  camofox-browser
+  ghcr.io/jo-inc/camofox-browser
 ```
 
 When a proxy is configured:
