@@ -678,6 +678,7 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `SESSION_TIMEOUT_MS` | Session inactivity timeout (0 = never) | `600000` (10min) |
 | `BROWSER_IDLE_TIMEOUT_MS` | Kill browser when idle (0 = never) | `300000` (5min) |
 | `CAMOFOX_INTERACTIVE` | Interactive browser mode: `desktop` opens a real local Camoufox window; `off` keeps normal headless behavior | `off` |
+| `CAMOFOX_SCROLL_WHEEL_TIMEOUT_MS` | How long `POST /tabs/:tabId/scroll` and the `scroll` action of `/act` wait for the mouse wheel to settle before scrolling the window with `scrollBy` instead | `2500` |
 | `HANDLER_TIMEOUT_MS` | Max time for any handler | `30000` (30s) |
 | `NAVIGATE_TIMEOUT_MS` | Max time to load a page, for `POST /tabs` with a `url` and for navigation. Raise it for slow, heavy pages; a page that does not load in time returns a retryable `504` (`tab_create_timeout`). | `30000` (30s) |
 | `CAMOFOX_SHUTDOWN_TIMEOUT_MS` | Maximum time graceful shutdown waits for persistence checkpoints and browser/session cleanup before forcing exit. Must be a positive integer. | `45000` (45s) |
