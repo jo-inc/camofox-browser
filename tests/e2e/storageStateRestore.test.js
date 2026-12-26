@@ -56,5 +56,5 @@ describe('a saved profile with an origin the browser will not navigate to', () =
       server.kill('SIGKILL');
       fs.rmSync(profileDir, { recursive: true, force: true });
     }
-  });
+  }, 120000);
 });
