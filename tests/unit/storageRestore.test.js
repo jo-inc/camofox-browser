@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, jest, test } from '@jest/globals';
-import { newContextRestoringStorage } from '../../lib/storage-restore.js';
+import { isStorageStateRestoreError, newContextRestoringStorage } from '../../lib/storage-restore.js';
 
 // Playwright's own wording: setStorageState rewrites whatever the restore navigation threw.
 function restoreError(cause, navigated) {
@@ -53,6 +53,20 @@ const cookies = [{ name: 'sid', value: 'secret', domain: 'example.com', path: '/
 const origins = ['https://example.com', 'https://7.html-load.com', 'https://www.wikipedia.org', 'https://6.stg.html-load.com', 'https://example.org']
   .map((origin, i) => ({ origin, localStorage: [{ name: 'k', value: 'v' + i }] }));
 const blocked = ['https://7.html-load.com', 'https://6.stg.html-load.com'];
+
+describe('isStorageStateRestoreError', () => {
+  test('matches Playwright\'s "Error setting storage state:" wording', () => {
+    // Pinned to Playwright's exact prefix: if a Playwright upgrade rewords it,
+    // the restore recovery would silently stop running, so this fails loudly.
+    expect(isStorageStateRestoreError(restoreError('NS_BINDING_ABORTED', ['https://example.com']))).toBe(true);
+    expect(isStorageStateRestoreError(new Error('browser.newContext: Error setting storage state:\nNS_ERROR_FAILURE\nCall log:\n'))).toBe(true);
+  });
+
+  test('does not match a near miss or an unrelated newContext error', () => {
+    expect(isStorageStateRestoreError(new Error('browser.newContext: Error setting storage state\nNS_ERROR_FAILURE'))).toBe(false);
+    expect(isStorageStateRestoreError(new Error('Target page, context or browser has been closed'))).toBe(false);
+  });
+});
 
 describe('newContextRestoringStorage', () => {
   test('restores without the origins whose restore navigation an extension blocks, keeping every cookie', async () => {
