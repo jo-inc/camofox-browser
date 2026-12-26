@@ -42,6 +42,8 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
     unzip \
+    # setpriv, required by camoufox's VirtualDisplay for headless Xvfb
+    util-linux \
     # Native-module build tools. better-sqlite3 may compile from source on arm64.
     build-essential \
     python3 \

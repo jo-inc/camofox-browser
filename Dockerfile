@@ -45,6 +45,8 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
     unzip \
+    # setpriv, required by camoufox's VirtualDisplay for headless Xvfb
+    util-linux \
     # yt-dlp runtime dependency
     python3-minimal \
     && rm -rf /var/lib/apt/lists/*
