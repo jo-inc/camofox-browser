@@ -1564,7 +1564,13 @@ async function closeSessionImpl(userId, session, {
   await withTimeout(session.context.close(), CONTEXT_CLOSE_TIMEOUT_MS, 'context close')
     .catch((err) => { log('warn', 'context close did not settle', { userId: key, error: err.message }); });
   sessions.delete(key);
-  await pluginEvents.emitAsync('session:destroyed', { userId: key, reason });
+  await withTimeout(
+    pluginEvents.emitAsync('session:destroyed', { userId: key, reason }),
+    SESSION_DESTROYING_TIMEOUT_MS,
+    'session destroyed'
+  ).catch((err) => {
+    log('warn', 'session:destroyed hooks did not settle', { userId: key, reason, error: err.message });
+  });
 
   refreshActiveTabsGauge();
 }

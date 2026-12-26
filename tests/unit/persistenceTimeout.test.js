@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { jest } from '@jest/globals';
@@ -138,6 +139,16 @@ describe('persistStorageState timeout and teardown recovery (#15584)', () => {
     expect(saved.cookies).toEqual([{ name: 'ok', value: '1' }]);
   });
 
+  test('server bounds the session:destroyed emit like session:destroying', () => {
+    const source = readFileSync(new URL('../../server.js', import.meta.url), 'utf8');
+    const start = source.indexOf("pluginEvents.emitAsync('session:destroyed'");
+    expect(start).toBeGreaterThan(-1);
+    const surrounding = source.slice(Math.max(0, start - 200), start + 300);
+    expect(surrounding).toMatch(/withTimeout\(\s*pluginEvents\.emitAsync\('session:destroyed'/);
+    expect(surrounding).toMatch(/SESSION_DESTROYING_TIMEOUT_MS/);
+    expect(surrounding).toMatch(/session:destroyed hooks did not settle/);
+  });
+
   test('late-settling session:destroying does not evict a replacement session', async () => {
     const events = createPluginEvents();
     const app = { delete: jest.fn() };
@@ -153,11 +164,16 @@ describe('persistStorageState timeout and teardown recovery (#15584)', () => {
     await registerPersistencePlugin(app, ctx, { profileDir: tmpDir, checkpointTimeoutMs: 500 });
 
     let finishOldCheckpoint;
+    let markCheckpointStarted;
+    const checkpointStarted = new Promise((resolve) => {
+      markCheckpointStarted = resolve;
+    });
     const oldContext = {
       storageState: jest.fn(
         () =>
           new Promise((resolve) => {
             finishOldCheckpoint = resolve;
+            markCheckpointStarted();
           })
       ),
     };
@@ -177,6 +193,7 @@ describe('persistStorageState timeout and teardown recovery (#15584)', () => {
     await events.emitAsync('session:destroyed', { userId: 'u2', reason: 'idle_timeout' });
     await events.emitAsync('session:created', { userId: 'u2', context: replacementContext });
 
+    await checkpointStarted;
     finishOldCheckpoint();
     await destroyingOld;
 
