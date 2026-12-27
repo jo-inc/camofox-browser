@@ -732,6 +732,23 @@ Or set the same preference in `camofox.config.json` and restart the server:
 
 The environment variable overrides the file setting. Set `CAMOFOX_INTERACTIVE=off` to return to normal headless behavior. This mode is intended for a person using the same machine; it does not expose a remote browser-control service.
 
+## Community Plugins
+
+Plugins maintained outside this repo. They run inside the server process with full access to its sessions and cookies, so read the code before installing one.
+
+| Plugin | What it adds |
+|--------|--------------|
+| [events](https://github.com/nayrosk/camofox-plugins/tree/main/plugins/events) | Per-user event queue: `camofox_events_wait` and an SSE stream |
+| [x](https://github.com/nayrosk/camofox-plugins/tree/main/plugins/x) | Read and use an X account, with events for new posts and notifications |
+
+Install from a checkout, then restart the server:
+
+```bash
+node scripts/plugin.js install https://github.com/nayrosk/camofox-plugins
+```
+
+To list yours, open a PR that adds a row.
+
 ## Architecture
 
 ```
