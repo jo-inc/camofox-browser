@@ -57,6 +57,17 @@ Captures outgoing requests.
 }
 ```
 
+### MCP tools
+
+When the plugin is enabled, the MCP server also lists both routes as tools:
+
+| Tool | Route |
+|------|-------|
+| `camofox_network_capture_responses` | `capture-network` |
+| `camofox_network_capture_requests` | `capture-requests` |
+
+A call returns only when the window closes, so the traffic has to happen meanwhile: from a parallel tool call, or because the page polls by itself.
+
 ### Parameters
 
 | Field | Type | Default | Range | Notes |

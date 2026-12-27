@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
 import { launchServer } from '../../lib/launcher.js';
 import { loadConfig } from '../../lib/config.js';
+import { TOOL_NAMES } from '../../mcp/lib/tool-contracts.mjs';
+import { buildPluginRequest, validatePluginToolDef } from '../../mcp/lib/plugin-tools.mjs';
 import { register } from './index.js';
 
 // Route-level contract for the network-capture plugin.
@@ -124,6 +126,7 @@ describe('network-capture routes (fake ctx)', () => {
 
   function setup() {
     const routes = new Map();
+    const tools = [];
     const app = { post: (route, ...handlers) => routes.set(route, handlers.at(-1)) };
     const page = fakePage();
     const tabState = { page, toolCalls: 0, consecutiveTimeouts: 2, consecutiveFailures: 1 };
@@ -143,9 +146,10 @@ describe('network-capture routes (fake ctx)', () => {
       safeError: (err) => err.message,
       failuresTotal: { labels: () => ({ inc: () => {} }) },
       auth: () => (_req, _res, next) => next(),
+      plugin: { registerTool: (def) => tools.push(def) },
     };
     register(app, ctx);
-    return { routes, page, tabState, session, events };
+    return { routes, tools, page, tabState, session, events };
   }
 
   function call(handler, params, body) {
@@ -162,6 +166,20 @@ describe('network-capture routes (fake ctx)', () => {
   test('registers both routes', () => {
     const { routes } = setup();
     expect([...routes.keys()]).toEqual(['/tabs/:tabId/capture-network', '/tabs/:tabId/capture-requests']);
+  });
+
+  test('declares a valid MCP tool for each route', () => {
+    const { tools } = setup();
+    const reservedNames = new Set(TOOL_NAMES);
+    const defs = tools.map((tool) => {
+      const result = validatePluginToolDef(tool, { pluginName: 'network-capture', reservedNames });
+      expect(result).toMatchObject({ ok: true });
+      return result.def;
+    });
+    const specs = defs.map((def) => buildPluginRequest(def, { tabId: 'tab1', urlPattern: 'api' }, { userId: 'u1' }));
+    expect(defs.map((d) => d.name)).toEqual(['camofox_network_capture_responses', 'camofox_network_capture_requests']);
+    expect(specs.map((s) => `${s.method} ${s.path}`)).toEqual(['POST /tabs/tab1/capture-network', 'POST /tabs/tab1/capture-requests']);
+    for (const spec of specs) expect(spec.body).toEqual({ urlPattern: 'api', userId: 'u1' });
   });
 
   test('capture-requests returns matching requests from the tab page', async () => {

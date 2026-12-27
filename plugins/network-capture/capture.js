@@ -45,7 +45,7 @@ function truncate(body, maxBodyBytes) {
  *
  * @param {object} page Playwright page (only on/off are used)
  * @param {object} opts
- * @param {RegExp} opts.regex compiled URL filter (validated by compileUrlPattern)
+ * @param {{test(url: string): boolean}} opts.regex compiled URL filter (validated by compileUrlPattern)
  * @param {number} opts.durationMs capture window
  * @param {number} opts.maxBodyBytes per-body cap before truncation
  * @param {number} opts.maxCaptures hard cap on captured responses

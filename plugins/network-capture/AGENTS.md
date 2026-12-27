@@ -7,6 +7,8 @@ Browser-level capture of a tab's network traffic. Attaches a short-lived `page.o
 - `POST /tabs/:tabId/capture-network` — capture responses (URL, status, body) (requires auth)
 - `POST /tabs/:tabId/capture-requests` — capture outgoing requests (URL, method, post data, headers) (requires auth)
 
+Also exposed to agents as the MCP tools `camofox_network_capture_responses` (`capture-network`) and `camofox_network_capture_requests` (`capture-requests`), declared in `index.js` via `ctx.plugin.registerTool`.
+
 ## Activation
 
 Disabled by default. Enable with `ENABLE_NETWORK_CAPTURE=1` env var or `"network-capture": { "enabled": true }` in `camofox.config.json`.

@@ -15,8 +15,34 @@
 
 import express from 'express';
 import { captureResponses, captureRequests } from './capture.js';
-import { parseCaptureParams, CAPTURE_MAX_BODY_BYTES, REQUEST_MAX_BODY_BYTES_DEFAULT } from './params.js';
+import {
+  parseCaptureParams,
+  CAPTURE_DURATION_MS,
+  CAPTURE_MAX_BODY_BYTES,
+  CAPTURE_MAX_CAPTURES,
+  MAX_URL_PATTERN_LENGTH,
+  REQUEST_MAX_BODY_BYTES_DEFAULT,
+} from './params.js';
 import { classifyError } from '../../lib/request-utils.js';
+
+const CAPTURE_TIMING = 'The call returns when durationMs has elapsed, so trigger the traffic while it is running.';
+
+function captureProperties(maxBodyBytesDefault) {
+  const range = ({ min, max }, fallback, description) => ({ type: 'number', minimum: min, maximum: max, default: fallback, description });
+  return {
+    tabId: { type: 'string', description: 'Tab identifier' },
+    urlPattern: {
+      type: 'string',
+      minLength: 1,
+      maxLength: MAX_URL_PATTERN_LENGTH,
+      default: 'graphql',
+      description: 'Case-insensitive text the URL must contain; * matches any run of characters, | separates alternatives. Not a regex',
+    },
+    durationMs: range(CAPTURE_DURATION_MS, CAPTURE_DURATION_MS.default, 'How long to capture, in milliseconds'),
+    maxCaptures: range(CAPTURE_MAX_CAPTURES, CAPTURE_MAX_CAPTURES.default, 'Further matches are only counted, in droppedByLimit'),
+    maxBodyBytes: range(CAPTURE_MAX_BODY_BYTES, maxBodyBytesDefault, 'Longer bodies are cut to this many UTF-8 bytes'),
+  };
+}
 
 export function register(app, ctx) {
   const { log, events, sessions, findTab, normalizeUserId, safeError, failuresTotal } = ctx;
@@ -63,5 +89,30 @@ export function register(app, ctx) {
     action: 'capture-requests',
     maxBodyBytesDefault: REQUEST_MAX_BODY_BYTES_DEFAULT,
     capture: captureRequests,
+  });
+
+  ctx.plugin.registerTool({
+    name: 'camofox_network_capture_responses',
+    description: `Capture the network responses (URL, status, body) a Camoufox tab receives whose URL matches a pattern. ${CAPTURE_TIMING}`,
+    inputSchema: {
+      type: 'object',
+      properties: captureProperties(CAPTURE_MAX_BODY_BYTES.default),
+      required: ['tabId'],
+    },
+    request: { method: 'POST', path: '/tabs/{tabId}/capture-network' },
+  });
+
+  ctx.plugin.registerTool({
+    name: 'camofox_network_capture_requests',
+    description: `Capture the network requests (URL, method, post data, headers) a Camoufox tab sends whose URL matches a pattern. Headers can include cookies and tokens; set includeHeaders to false to leave them out. ${CAPTURE_TIMING}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...captureProperties(REQUEST_MAX_BODY_BYTES_DEFAULT),
+        includeHeaders: { type: 'boolean', default: true, description: 'Include request headers' },
+      },
+      required: ['tabId'],
+    },
+    request: { method: 'POST', path: '/tabs/{tabId}/capture-requests' },
   });
 }
