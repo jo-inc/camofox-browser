@@ -8,7 +8,7 @@
 import { describe, test, expect, beforeAll } from '@jest/globals';
 
 // ============================================================================
-// Payload validation rules (mirrored from worker)
+// Payload validation rules (mirrored from workers/crash-reporter/index.ts)
 // ============================================================================
 
 const VALID_TYPES = new Set([
@@ -18,121 +18,568 @@ const VALID_TYPES = new Set([
 
 function isValidType(type) {
   if (VALID_TYPES.has(type)) return true;
+  if (/^(?:[A-Z][A-Za-z0-9]*)?(?:Error|Exception)$/.test(type)) return true;
   return /^(hang|signal|stuck|leak|crash):[\w\-.:]+$/.test(type);
 }
 
-function validatePayload(data) {
-  if (!data || typeof data !== 'object') return null;
-  if (typeof data.type !== 'string' || !isValidType(data.type)) return null;
-  if (typeof data.signature !== 'string' || !/^[0-9a-f]{8}$/.test(data.signature)) return null;
-  if (typeof data.title !== 'string' || data.title.length === 0 || data.title.length > 256) return null;
-  if (typeof data.body !== 'string' || data.body.length > 65536) return null;
-  if (!Array.isArray(data.labels) || data.labels.some((l) => typeof l !== 'string')) return null;
-  return {
-    type: data.type,
-    signature: data.signature,
-    title: data.title,
-    body: data.body,
-    labels: data.labels.slice(0, 5),
-    version: typeof data.version === 'string' ? data.version : undefined,
-  };
+const ALLOWED_LABELS = new Set([
+  'auto-report', 'crash', 'hang', 'stuck', 'memory-leak', 'likely-sleep',
+  'bot-detection', 'bug',
+]);
+
+function labelsMatchType(type, labels) {
+  if (!labels.includes('auto-report')) return false;
+  const has = (l) => labels.includes(l);
+  const isCrash = type === 'crash' || type.startsWith('crash:') || type.startsWith('signal:') || /(?:Error|Exception)$/.test(type);
+  if (isCrash) {
+    return has('crash') && !has('hang') && !has('stuck') && !has('memory-leak') && !has('likely-sleep') && !has('bot-detection');
+  }
+  if (type === 'hang' || type.startsWith('hang:')) {
+    return has('hang') && !has('crash') && !has('stuck') && !has('memory-leak') && !has('likely-sleep');
+  }
+  if (type === 'stuck' || type.startsWith('stuck:')) {
+    if (!has('stuck') || has('crash') || has('hang') || has('memory-leak') || has('bot-detection')) return false;
+    if (has('likely-sleep') && type !== 'stuck:event-loop') return false;
+    return true;
+  }
+  if (type.startsWith('leak:')) {
+    return has('memory-leak') && !has('crash') && !has('hang') && !has('stuck') && !has('likely-sleep') && !has('bot-detection');
+  }
+  return false;
 }
+
+const MIN_VERSION = '1.10.0';
+const VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/;
+
+function parseVersion(version) {
+  const m = VERSION_RE.exec(version);
+  if (!m) return null;
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (parts.some((n) => !Number.isSafeInteger(n) || n > 99999)) return null;
+  return parts;
+}
+
+function isVersionAllowed(version) {
+  if (!version) return false;
+  const parts = parseVersion(version);
+  if (!parts) return false;
+  const min = parseVersion(MIN_VERSION);
+  if (!min) return false;
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] > min[i]) return true;
+    if (parts[i] < min[i]) return false;
+  }
+  return true;
+}
+
+const BODY_HEADER = '> Auto-reported by camofox-crash-reporter. All data is anonymized.';
+const ENV_BLOCK_RE = /^> Auto-reported by camofox-crash-reporter\. All data is anonymized\.\n\n## Environment\n- \*\*version:\*\* ([^\n]+)\n- \*\*node:\*\* ([^\n]+)\n- \*\*platform:\*\* ([^\n]+)\n- \*\*uptime:\*\* ([^\n]+)\n/;
+const NODE_RE = /^(?:v?\d+\.\d+\.\d+|unknown)$/;
+const PLATFORM_RE = /^(?:[a-z0-9]+|unknown)$/;
+const UPTIME_RE = /^(?:\d+ min|unknown)$/;
+const ALLOWED_KEYS = new Set(['type', 'signature', 'title', 'body', 'labels', 'version']);
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b-\x1f\x7f]/;
+
+function fnv1a(str) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = (hash * 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+function extractFencedSection(body, heading) {
+  const marker = `\n${heading}\n\`\`\`\n`;
+  const start = body.indexOf(marker);
+  if (start === -1) return null;
+  const contentStart = start + marker.length;
+  let sectionEnd = body.length;
+  for (const next of ['\n## ', '\n<details>']) {
+    const idx = body.indexOf(next, contentStart);
+    if (idx !== -1 && idx < sectionEnd) sectionEnd = idx;
+  }
+  const section = body.slice(contentStart, sectionEnd);
+  const fence = section.lastIndexOf('\n```');
+  if (fence === -1) return null;
+  return section.slice(0, fence);
+}
+
+function firstStackFrame(stack) {
+  const frames = stack.split('\n').slice(1);
+  for (const frame of frames) {
+    const trimmed = frame.trim();
+    if (trimmed.startsWith('at ') && !trimmed.includes('node_modules') && !trimmed.includes('node:internal')) {
+      const fileMatch = trimmed.match(/\(([^)]+)\)/) || trimmed.match(/at\s+(.+)$/);
+      if (fileMatch) {
+        const loc = fileMatch[1];
+        const parts = loc.replace(/\\/g, '/').split('/');
+        const last = parts[parts.length - 1];
+        const [file, line] = last.split(':');
+        return `${file}:${line || '?'}`;
+      }
+    }
+  }
+  return '';
+}
+
+function verifySignature(p) {
+  const errorContent = extractFencedSection(p.body, '## Error') ?? '';
+  const stackContent = extractFencedSection(p.body, '## Stack Trace');
+  const candidates = [];
+  const message = errorContent.slice(0, 80);
+
+  if (p.type.startsWith('leak:') || p.type.startsWith('stuck:') || p.type === 'stuck') {
+    if (p.type === 'stuck:event-loop') {
+      const routeMatch = p.body.match(/- \*\*last route:\*\* ([^\n]+)/);
+      const route = routeMatch ? routeMatch[1] : 'idle';
+      candidates.push(fnv1a(`${p.type}|EventLoopStall|${route.slice(0, 80)}`));
+    }
+    candidates.push(fnv1a(`${p.type}|unknown|${message}`));
+  } else if (p.type.startsWith('hang:') || p.type === 'hang') {
+    if (stackContent) {
+      const frame = firstStackFrame(stackContent);
+      if (frame) candidates.push(fnv1a(`${p.type}|unknown|${frame}`));
+    }
+    candidates.push(fnv1a(`${p.type}|unknown|${message}`));
+  } else {
+    const names = new Set([p.type, 'unknown']);
+    if (stackContent) {
+      const firstLine = stackContent.split('\n')[0] || '';
+      const nameMatch = firstLine.match(/^([A-Za-z][A-Za-z0-9]*):/);
+      if (nameMatch) names.add(nameMatch[1]);
+      const frame = firstStackFrame(stackContent);
+      if (frame) {
+        for (const name of names) candidates.push(fnv1a(`${p.type}|${name}|${frame}`));
+      }
+    }
+    for (const name of names) candidates.push(fnv1a(`${p.type}|${name}|${message}`));
+  }
+  return candidates.includes(p.signature);
+}
+
+function validatePayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const d = data;
+  for (const key of Object.keys(d)) {
+    if (!ALLOWED_KEYS.has(key)) return null;
+  }
+  if (typeof d.type !== 'string' || !isValidType(d.type)) return null;
+  if (typeof d.signature !== 'string' || !/^[0-9a-f]{8}$/.test(d.signature)) return null;
+  if (typeof d.title !== 'string' || d.title.length === 0 || d.title.length > 256) return null;
+  if (CONTROL_CHARS_RE.test(d.title)) return null;
+  if (typeof d.body !== 'string' || d.body.length === 0 || d.body.length > 65536) return null;
+  if (CONTROL_CHARS_RE.test(d.body)) return null;
+  if (!Array.isArray(d.labels) || d.labels.length === 0 || d.labels.length > 5) return null;
+  if (d.labels.some((l) => typeof l !== 'string' || !ALLOWED_LABELS.has(l))) return null;
+  const labels = [...new Set(d.labels)];
+  if (!labelsMatchType(d.type, labels)) return null;
+  if (typeof d.version !== 'string' || !isVersionAllowed(d.version)) return null;
+  const version = d.version;
+  const titlePrefix = `[${d.signature}] ${d.type}: `;
+  if (!d.title.startsWith(titlePrefix)) return null;
+  const titleMessage = d.title.slice(titlePrefix.length);
+  if (!titleMessage) return null;
+  const envMatch = ENV_BLOCK_RE.exec(d.body);
+  if (!envMatch) return null;
+  const [, bodyVersion, bodyNode, bodyPlatform, bodyUptime] = envMatch;
+  if (bodyVersion !== version) return null;
+  if (!NODE_RE.test(bodyNode) || !PLATFORM_RE.test(bodyPlatform) || !UPTIME_RE.test(bodyUptime)) return null;
+  const errorMarker = '\n## Error\n```\n';
+  if (d.body.includes(errorMarker)) {
+    if (!d.body.includes(errorMarker + titleMessage)) return null;
+  } else if (titleMessage !== d.type) {
+    return null;
+  }
+  const report = {
+    type: d.type,
+    signature: d.signature,
+    title: d.title,
+    body: d.body,
+    labels,
+    version,
+  };
+  if (!verifySignature(report)) return null;
+  return report;
+}
+
+function isMatchingIssue(item, signature, type) {
+  const title = item.title || '';
+  const body = item.body || '';
+  return title.startsWith(`[${signature}] ${type}: `) && body.includes(BODY_HEADER);
+}
+
+// ============================================================================
+// Payload builders
+// ============================================================================
+
+function defaultMessage(type) {
+  if (type === 'hang:navigate' || type === 'hang') return 'Operation "navigate" hung for 30s';
+  if (type === 'stuck:event-loop') return 'Event loop stalled for 17s (threshold: 5s)';
+  if (type === 'stuck:tab-lock' || type === 'stuck') return 'Tab lock held for 60s (tab destroyed)';
+  if (type.startsWith('leak:')) {
+    return 'Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB) over 12min; still climbing (+80MB during window); 1 active session(s)';
+  }
+  if (type.startsWith('signal:')) return 'killed';
+  return 'boom';
+}
+
+function defaultStack(type, message) {
+  if (type.startsWith('hang:')) {
+    return 'Error: navigate timed out after 30000ms\n    at Timeout._onTimeout (file://<path>/server.js:598:31)';
+  }
+  if (type.startsWith('leak:') || type.startsWith('stuck:') || type === 'stuck') return null;
+  return `${type === 'crash' ? 'Error' : type}: ${message}\n    at foo (server.js:10:5)`;
+}
+
+function defaultLabels(type) {
+  if (type === 'crash' || type.startsWith('crash:') || type.startsWith('signal:') || /(?:Error|Exception)$/.test(type)) return ['crash', 'auto-report'];
+  if (type === 'hang' || type.startsWith('hang:')) return ['hang', 'auto-report'];
+  if (type === 'stuck' || type.startsWith('stuck:')) return ['stuck', 'auto-report'];
+  if (type.startsWith('leak:')) return ['auto-report', 'memory-leak'];
+  return ['auto-report'];
+}
+
+function computeSignature(type, { message, stack, route }) {
+  if (type.startsWith('leak:') || type.startsWith('stuck:') || type === 'stuck') {
+    if (type === 'stuck:event-loop') {
+      return fnv1a(`${type}|EventLoopStall|${(route ?? 'idle').slice(0, 80)}`);
+    }
+    return fnv1a(`${type}|unknown|${message.slice(0, 80)}`);
+  }
+  if (type.startsWith('hang:') || type === 'hang') {
+    const frame = stack ? firstStackFrame(stack) : '';
+    return fnv1a(`${type}|unknown|${frame || message.slice(0, 80)}`);
+  }
+  const name = type === 'crash' ? 'unknown' : type;
+  const frame = stack ? firstStackFrame(stack) : '';
+  return fnv1a(`${type}|${name}|${frame || message.slice(0, 80)}`);
+}
+
+function makeBody({ version = '1.20.0', node = 'v24.22.2', platform = 'linux', uptime = '12 min', message = 'boom', stack = null, extra = '' } = {}) {
+  const sections = [
+    BODY_HEADER,
+    '',
+    '## Environment',
+    `- **version:** ${version}`,
+    `- **node:** ${node}`,
+    `- **platform:** ${platform}`,
+    `- **uptime:** ${uptime}`,
+    '',
+    '## Error',
+    '```',
+    message,
+    '```',
+  ];
+  if (stack) sections.push('', '## Stack Trace', '```', stack, '```');
+  if (extra) sections.push('', extra);
+  return sections.join('\n');
+}
+
+function makePayload(overrides = {}) {
+  const type = overrides.type ?? 'Error';
+  const version = overrides.version ?? '1.20.0';
+  const message = overrides.message ?? defaultMessage(type);
+  const stack = overrides.stack === undefined ? defaultStack(type, message) : overrides.stack;
+  const route = overrides.route ?? 'POST /tabs';
+  const extra = overrides.extra ?? (type === 'stuck:event-loop' ? `## Stall Details\n- **stall duration:** 17s\n- **last route:** ${route}` : '');
+  const body = overrides.body ?? makeBody({ version, message, stack, extra });
+  const signature = overrides.signature ?? computeSignature(type, { message, stack, route });
+  const title = overrides.title ?? `[${signature}] ${type}: ${message.slice(0, 120)}`;
+  const labels = overrides.labels ?? defaultLabels(type);
+  const payload = { type, signature, title, body, labels, version };
+  for (const key of ['type', 'signature', 'title', 'body', 'labels', 'version']) {
+    if (Object.prototype.hasOwnProperty.call(overrides, key)) {
+      if (overrides[key] === undefined) delete payload[key];
+      else payload[key] = overrides[key];
+    }
+  }
+  return payload;
+}
+
+// ============================================================================
+// Payload validation
+// ============================================================================
 
 describe('payload validation', () => {
 
-  test('accepts valid crash report', () => {
-    const result = validatePayload({
-      type: 'crash', signature: 'aabb1122',
-      title: '[aabb1122] crash: test', body: '## Error\ntest',
-      labels: ['crash', 'auto-report'], version: '1.8.2',
-    });
+  test('accepts valid crash report (Error type from client)', () => {
+    const result = validatePayload(makePayload({ type: 'Error' }));
+    expect(result).not.toBeNull();
+    expect(result.type).toBe('Error');
+    expect(result.labels).toEqual(['crash', 'auto-report']);
+  });
+
+  test('accepts crash type', () => {
+    const result = validatePayload(makePayload({ type: 'crash' }));
     expect(result).not.toBeNull();
     expect(result.type).toBe('crash');
   });
 
   test('accepts hang:navigate type', () => {
-    expect(validatePayload({
-      type: 'hang:navigate', signature: 'deadbeef',
-      title: 'test', body: 'body', labels: ['hang'],
-    })).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'hang:navigate' }))).not.toBeNull();
   });
 
   test('accepts stuck:event-loop type', () => {
-    expect(validatePayload({
-      type: 'stuck:event-loop', signature: '11223344',
-      title: 'test', body: 'body', labels: ['stuck'],
-    })).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'stuck:event-loop' }))).not.toBeNull();
+  });
+
+  test('accepts stuck:tab-lock type', () => {
+    expect(validatePayload(makePayload({ type: 'stuck:tab-lock' }))).not.toBeNull();
   });
 
   test('accepts signal:SIGTERM type', () => {
-    expect(validatePayload({
-      type: 'signal:SIGTERM', signature: 'aabbccdd',
-      title: 'test', body: 'body', labels: ['crash'],
-    })).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'signal:SIGTERM' }))).not.toBeNull();
   });
 
   test('accepts leak:native-memory type', () => {
-    expect(validatePayload({
-      type: 'leak:native-memory', signature: 'eeff0011',
-      title: 'test', body: 'body', labels: ['auto-report', 'memory-leak'],
-    })).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'leak:native-memory' }))).not.toBeNull();
+  });
+
+  test('accepts JS error names from err.name', () => {
+    for (const type of ['TypeError', 'RangeError', 'ReferenceError', 'TimeoutError', 'DOMException', 'AggregateError']) {
+      expect(validatePayload(makePayload({ type }))).not.toBeNull();
+    }
+  });
+
+  test('accepts the real #17528 leak report shape', () => {
+    const message = 'Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB) over 12min; still climbing (+80MB during window); 1 active session(s)';
+    const payload = makePayload({
+      type: 'leak:native-memory',
+      version: '1.18.1',
+      message,
+      signature: '1f7ef734',
+      title: '[1f7ef734] leak:native-memory: Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB)',
+      labels: ['auto-report', 'memory-leak'],
+    });
+    expect(validatePayload(payload)).not.toBeNull();
+  });
+
+  test('rejects the forged +1 replay (real #17528 signature/body with Version: 1.19.0)', () => {
+    const message = 'Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB) over 12min; still climbing (+80MB during window); 1 active session(s)';
+    const payload = makePayload({
+      type: 'leak:native-memory',
+      version: '1.18.1',
+      message,
+      signature: '1f7ef734',
+      title: '[1f7ef734] leak:native-memory: Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB)',
+      labels: ['auto-report', 'memory-leak'],
+    });
+    expect(validatePayload(payload)).not.toBeNull();
+    expect(validatePayload({ ...payload, version: '1.19.0' })).toBeNull();
+    expect(validatePayload({ ...payload, version: '1.19.0', body: 'x' })).toBeNull();
+  });
+
+  test('accepts legacy v1.7.2 stuck:event-loop signature (unknown + message)', () => {
+    const message = 'Event loop stalled for 17s (threshold: 5s)';
+    const sig = fnv1a(`stuck:event-loop|unknown|${message.slice(0, 80)}`);
+    const payload = makePayload({
+      type: 'stuck:event-loop',
+      message,
+      signature: sig,
+      title: `[${sig}] stuck:event-loop: ${message}`,
+      extra: '## Stall Details\n- **stall duration:** 17s\n- **last route:** GET [unmatched]',
+    });
+    expect(validatePayload(payload)).not.toBeNull();
   });
 
   test('rejects unknown type', () => {
-    expect(validatePayload({ type: 'xss:injection', signature: 'aabb1122', title: 'test', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ type: 'xss:injection' }))).toBeNull();
   });
 
   test('rejects type with special characters', () => {
-    expect(validatePayload({ type: 'crash; rm -rf /', signature: 'aabb1122', title: 'test', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ type: 'crash; rm -rf /' }))).toBeNull();
   });
 
   test('rejects non-hex signature', () => {
-    expect(validatePayload({ type: 'crash', signature: 'not-hex!', title: 'test', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ signature: 'not-hex!' }))).toBeNull();
   });
 
   test('rejects too-short signature', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb', title: 'test', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ signature: 'aabb' }))).toBeNull();
   });
 
   test('rejects too-long signature', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb11223344', title: 'test', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ signature: 'aabb11223344' }))).toBeNull();
+  });
+
+  test('rejects uppercase signature', () => {
+    expect(validatePayload(makePayload({ signature: 'AABB1122' }))).toBeNull();
   });
 
   test('rejects empty title', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb1122', title: '', body: 'body', labels: [] })).toBeNull();
+    expect(validatePayload(makePayload({ title: '' }))).toBeNull();
   });
 
   test('rejects title > 256 chars', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb1122', title: 'x'.repeat(257), body: 'body', labels: [] })).toBeNull();
+    const p = makePayload();
+    expect(validatePayload({ ...p, title: `[${p.signature}] ${p.type}: ${'x'.repeat(257)}` })).toBeNull();
+  });
+
+  test('rejects title not starting with [signature] type:', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, title: `[ignored]` })).toBeNull();
+    expect(validatePayload({ ...p, title: `[${p.signature}] wrong: boom` })).toBeNull();
+  });
+
+  test('rejects title message that does not match body error message', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, title: `[${p.signature}] ${p.type}: different message` })).toBeNull();
+  });
+
+  test('rejects title with control characters', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, title: `[${p.signature}] ${p.type}: boom\x00` })).toBeNull();
   });
 
   test('rejects body > 64KB', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb1122', title: 'test', body: 'x'.repeat(65537), labels: [] })).toBeNull();
+    const p = makePayload();
+    expect(validatePayload({ ...p, body: p.body + 'x'.repeat(65537) })).toBeNull();
+  });
+
+  test('rejects body without auto-report header', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, body: p.body.replace(BODY_HEADER, 'hello') })).toBeNull();
+  });
+
+  test('rejects body without Environment block', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, body: p.body.replace('## Environment', '## Other') })).toBeNull();
+  });
+
+  test('rejects body with invalid node/platform/uptime', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, body: p.body.replace('- **node:** v24.22.2', '- **node:** evil') })).toBeNull();
+    expect(validatePayload({ ...p, body: p.body.replace('- **platform:** linux', '- **platform:** <script>') })).toBeNull();
+    expect(validatePayload({ ...p, body: p.body.replace('- **uptime:** 12 min', '- **uptime:** forever') })).toBeNull();
+  });
+
+  test('rejects body with control characters', () => {
+    const p = makePayload();
+    expect(validatePayload({ ...p, body: p.body + '\x00' })).toBeNull();
   });
 
   test('rejects non-string labels', () => {
-    expect(validatePayload({ type: 'crash', signature: 'aabb1122', title: 'test', body: 'body', labels: [123] })).toBeNull();
+    expect(validatePayload(makePayload({ labels: [123] }))).toBeNull();
   });
 
-  test('truncates labels to 5', () => {
-    const result = validatePayload({ type: 'crash', signature: 'aabb1122', title: 'test', body: 'body', labels: ['a','b','c','d','e','f','g'] });
-    expect(result.labels).toHaveLength(5);
+  test('rejects empty labels', () => {
+    expect(validatePayload(makePayload({ labels: [] }))).toBeNull();
   });
 
-  test('rejects null payload', () => { expect(validatePayload(null)).toBeNull(); });
-  test('rejects string payload', () => { expect(validatePayload('not an object')).toBeNull(); });
-  test('rejects missing fields', () => { expect(validatePayload({ type: 'crash' })).toBeNull(); });
-
-  test('version is optional', () => {
-    const result = validatePayload({ type: 'crash', signature: 'aabb1122', title: 'test', body: 'body', labels: [] });
-    expect(result).not.toBeNull();
-    expect(result.version).toBeUndefined();
+  test('rejects more than 5 labels', () => {
+    expect(validatePayload(makePayload({ labels: ['auto-report', 'crash', 'bug', 'hang', 'stuck', 'memory-leak'] }))).toBeNull();
   });
 
-  test('version must be string if present', () => {
-    const result = validatePayload({ type: 'crash', signature: 'aabb1122', title: 'test', body: 'body', labels: [], version: 42 });
-    expect(result).not.toBeNull();
-    expect(result.version).toBeUndefined();
+  test('rejects unknown labels (incident payloads)', () => {
+    for (const bad of ['pwned-by-attacker', 'judge-poc-label-30620', 'probe-lbl-43de6960', 'judge-poc-a63a95b0', 'security', 'good first issue']) {
+      expect(validatePayload(makePayload({ labels: ['auto-report', 'crash', bad] }))).toBeNull();
+    }
+  });
+
+  test('rejects labels that do not match the report type', () => {
+    expect(validatePayload(makePayload({ type: 'Error', labels: ['auto-report', 'memory-leak'] }))).toBeNull();
+    expect(validatePayload(makePayload({ type: 'hang:navigate', labels: ['auto-report', 'stuck'] }))).toBeNull();
+    expect(validatePayload(makePayload({ type: 'leak:native-memory', labels: ['auto-report', 'crash'] }))).toBeNull();
+    expect(validatePayload(makePayload({ type: 'stuck:tab-lock', labels: ['auto-report', 'stuck', 'likely-sleep'] }))).toBeNull();
+    expect(validatePayload(makePayload({ type: 'Error', labels: ['auto-report', 'crash', 'bot-detection'] }))).toBeNull();
+  });
+
+  test('rejects labels missing auto-report', () => {
+    expect(validatePayload(makePayload({ labels: ['crash'] }))).toBeNull();
+  });
+
+  test('accepts optional client labels on the right types', () => {
+    expect(validatePayload(makePayload({ type: 'hang:navigate', labels: ['hang', 'auto-report', 'bot-detection'] }))).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'stuck:event-loop', labels: ['stuck', 'auto-report', 'likely-sleep'] }))).not.toBeNull();
+    expect(validatePayload(makePayload({ type: 'Error', labels: ['crash', 'auto-report', 'bug'] }))).not.toBeNull();
+  });
+
+  test('rejects null, string, array payloads', () => {
+    expect(validatePayload(null)).toBeNull();
+    expect(validatePayload('not an object')).toBeNull();
+    expect(validatePayload([])).toBeNull();
+  });
+
+  test('rejects missing fields', () => {
+    expect(validatePayload({ type: 'crash' })).toBeNull();
+    expect(validatePayload(makePayload({ body: undefined }))).toBeNull();
+    expect(validatePayload(makePayload({ labels: undefined }))).toBeNull();
+    expect(validatePayload(makePayload({ version: undefined }))).toBeNull();
+  });
+
+  test('rejects unknown extra fields', () => {
+    expect(validatePayload({ ...makePayload(), assignees: ['attacker'] })).toBeNull();
+    expect(validatePayload({ ...makePayload(), milestone: 1 })).toBeNull();
+  });
+
+  test('rejects missing version', () => {
+    expect(validatePayload(makePayload({ version: undefined }))).toBeNull();
+  });
+
+  test('rejects non-string version', () => {
+    expect(validatePayload(makePayload({ version: 42 }))).toBeNull();
+  });
+
+  test('rejects malformed or too-old versions', () => {
+    for (const version of ['1.9.9', '1.10', '1.10.0.1', 'v1.20.0', '1.20.0foo', 'unknown', '1.20.0-', '1.20.0+build']) {
+      const p = makePayload({ version });
+      expect(validatePayload(p)).toBeNull();
+    }
+  });
+
+  test('accepts minimum and prerelease versions', () => {
+    expect(validatePayload(makePayload({ version: '1.10.0' }))).not.toBeNull();
+    expect(validatePayload(makePayload({ version: '1.20.0' }))).not.toBeNull();
+    expect(validatePayload(makePayload({ version: '1.20.0-beta.1' }))).not.toBeNull();
+  });
+
+  test('rejects version that does not match the body version line', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    expect(validatePayload({ ...p, version: '1.19.0' })).toBeNull();
+  });
+
+  test('rejects replayed signature with a different body', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    const other = makePayload({
+      type: 'leak:native-memory',
+      version: '1.19.0',
+      message: 'Native memory grew by 999MB (baseline: 100MB, current: 1099MB, high-water: 1099MB) over 5min; still climbing (+50MB during window); 2 active session(s)',
+    });
+    expect(validatePayload({ ...p, body: other.body })).toBeNull();
+  });
+
+  test('rejects replayed signature with a different type', () => {
+    const leak = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    const crash = makePayload({ type: 'Error' });
+    expect(validatePayload({ ...crash, signature: leak.signature, title: `[${leak.signature}] Error: boom` })).toBeNull();
+  });
+});
+
+// ============================================================================
+// Existing-issue matching (+1 comment target)
+// ============================================================================
+
+describe('existing issue matching', () => {
+
+  test('matches a telemetry issue with the same signature and type', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    expect(isMatchingIssue({ title: p.title, body: p.body }, p.signature, p.type)).toBe(true);
+  });
+
+  test('rejects an issue with the same signature but a different type', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    expect(isMatchingIssue({ title: p.title, body: p.body }, p.signature, 'Error')).toBe(false);
+  });
+
+  test('rejects a human issue that mentions the signature but is not an auto-report', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    expect(isMatchingIssue({ title: p.title, body: 'I saw this too' }, p.signature, p.type)).toBe(false);
+  });
+
+  test('rejects an issue whose title does not start with the signature prefix', () => {
+    const p = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
+    expect(isMatchingIssue({ title: `Re: ${p.title}`, body: p.body }, p.signature, p.type)).toBe(false);
   });
 });
 
@@ -142,38 +589,103 @@ describe('payload validation', () => {
 
 describe('client<->worker payload compatibility', () => {
 
-  let stackSignature, anonymize;
+  let stackSignature, anonymize, createReporter;
 
   beforeAll(async () => {
     const reporter = await import('../../lib/reporter.js');
     stackSignature = reporter.stackSignature;
     anonymize = reporter.anonymize;
+    createReporter = reporter.createReporter;
   });
 
   test('stackSignature produces valid 8-char hex accepted by worker', () => {
-    const sig = stackSignature('crash', new Error('test'));
+    const err = new Error('test');
+    const sig = stackSignature('crash', err);
     expect(sig).toMatch(/^[0-9a-f]{8}$/);
-    expect(validatePayload({ type: 'crash', signature: sig, title: `[${sig}] crash: test`, body: 'body', labels: ['crash'] })).not.toBeNull();
+    const payload = makePayload({
+      type: 'crash',
+      signature: sig,
+      message: 'test',
+      stack: err.stack,
+      title: `[${sig}] crash: test`,
+      labels: ['crash', 'auto-report'],
+    });
+    expect(validatePayload(payload)).not.toBeNull();
   });
 
   test('hang type from client matches worker validation', () => {
-    const sig = stackSignature('hang:navigate', { name: 'TimeoutError', message: 'test' });
-    expect(validatePayload({ type: 'hang:navigate', signature: sig, title: 'test', body: 'body', labels: ['hang', 'auto-report'] })).not.toBeNull();
+    const message = 'Operation "navigate" hung for 30s';
+    const sig = stackSignature('hang:navigate', { message });
+    expect(validatePayload(makePayload({
+      type: 'hang:navigate',
+      signature: sig,
+      message,
+      stack: null,
+      title: `[${sig}] hang:navigate: ${message}`,
+      labels: ['hang', 'auto-report'],
+    }))).not.toBeNull();
   });
 
   test('stuck type from client matches worker validation', () => {
-    const sig = stackSignature('stuck:event-loop', { name: 'EventLoopStall', message: 'idle' });
-    expect(validatePayload({ type: 'stuck:event-loop', signature: sig, title: 'test', body: 'body', labels: ['stuck', 'auto-report'] })).not.toBeNull();
+    const message = 'Event loop stalled for 17s (threshold: 5s)';
+    const sig = stackSignature('stuck:event-loop', { name: 'EventLoopStall', message: 'POST /tabs', stack: '' });
+    expect(validatePayload(makePayload({
+      type: 'stuck:event-loop',
+      signature: sig,
+      message,
+      route: 'POST /tabs',
+      title: `[${sig}] stuck:event-loop: ${message}`,
+      labels: ['stuck', 'auto-report'],
+    }))).not.toBeNull();
   });
 
   test('leak type from client matches worker validation', () => {
-    const sig = stackSignature('leak:native-memory', { name: 'MemoryLeak', message: 'test' });
-    expect(validatePayload({ type: 'leak:native-memory', signature: sig, title: 'test', body: 'body', labels: ['auto-report', 'memory-leak'] })).not.toBeNull();
+    const message = 'Native memory grew by 436MB (baseline: 396MB, current: 832MB, high-water: 832MB) over 12min; still climbing (+80MB during window); 1 active session(s)';
+    const sig = stackSignature('leak:native-memory', { message });
+    expect(validatePayload(makePayload({
+      type: 'leak:native-memory',
+      signature: sig,
+      message,
+      stack: null,
+      title: `[${sig}] leak:native-memory: ${message.slice(0, 120)}`,
+      labels: ['auto-report', 'memory-leak'],
+    }))).not.toBeNull();
   });
 
   test('signal type from client matches worker validation', () => {
-    const sig = stackSignature('signal:SIGTERM', new Error('killed'));
-    expect(validatePayload({ type: 'signal:SIGTERM', signature: sig, title: 'test', body: 'body', labels: ['crash', 'auto-report'] })).not.toBeNull();
+    const err = new Error('killed');
+    const sig = stackSignature('signal:SIGTERM', err);
+    expect(validatePayload(makePayload({
+      type: 'signal:SIGTERM',
+      signature: sig,
+      message: 'killed',
+      stack: err.stack,
+      title: `[${sig}] signal:SIGTERM: killed`,
+      labels: ['crash', 'auto-report'],
+    }))).not.toBeNull();
+  });
+
+  test('real reporter client payloads pass worker validation', async () => {
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      calls.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ status: 'created' }) };
+    };
+    try {
+      const reporter = createReporter({ crashReportEnabled: true, version: '1.20.0' });
+      await reporter.reportCrash(new Error('boom'));
+      await reporter.reportCrash(new Error('killed'), { signal: 'SIGTERM' });
+      await reporter.reportHang('navigate', 30000);
+      await reporter.reportStuckLoop(60000);
+      await reporter.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    expect(calls.length).toBeGreaterThanOrEqual(4);
+    for (const payload of calls) {
+      expect(validatePayload(payload)).not.toBeNull();
+    }
   });
 
   test('anonymized body is within 64KB limit', () => {
