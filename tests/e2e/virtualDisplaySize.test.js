@@ -57,7 +57,7 @@ describeLinux('the virtual display has the size camofox asks for', () => {
     const server = launchServer({
       pluginDir: path.resolve(__dirname, '../..'),
       port,
-      env: { ...loadConfig().serverEnv, DEBUG_RESPONSES: 'false', ...extraEnv, ...vncEnv },
+      env: { ...loadConfig().serverEnv, CAMOFOX_CRASH_REPORT_ENABLED: 'false', DEBUG_RESPONSES: 'false', ...extraEnv, ...vncEnv },
       log: { info: () => {}, error: () => {} },
     });
     let xvfb = [];

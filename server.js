@@ -61,6 +61,7 @@ import { parseWheelParams, resolveViewportCenter } from './lib/interaction-param
 import { scrollPage } from './lib/scroll.js';
 import { acquirePageLease, hasActivePageLeases, isPageLeased, releasePageLease, setLeasedPage } from './lib/page-lease.js';
 import { createReporter, createTabHealthTracker, collectResourceSnapshot, classifyProxyError, browserProcessTreeRssMb, browserProcessNameRssMb } from './lib/reporter.js';
+import { createHeartbeat } from './lib/heartbeat.js';
 import { mountDocs } from './lib/openapi.js';
 import { initSentry, captureException as sentryCaptureException, setupExpressErrorHandler as setupSentryErrorHandler, flush as sentryFlush } from './lib/sentry.js';
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
@@ -92,6 +93,8 @@ const _pkgVersion = (() => { try { return JSON.parse(readFileSync(new URL('./pac
 // --- Sentry error tracking ---
 initSentry({ ...CONFIG, version: _pkgVersion });
 const reporter = createReporter({ ...CONFIG, version: _pkgVersion });
+const heartbeat = createHeartbeat({ ...CONFIG, version: _pkgVersion });
+heartbeat.start();
 function _countTabs() {
   let total = 0;
   for (const session of sessions.values()) {
@@ -9025,6 +9028,7 @@ async function gracefulShutdown(signal) {
   });
 
   await closeBrowserFully(`shutdown:${signal}`);
+  await heartbeat.stop();
   await sentryFlush(2000);
   process.exit(0);
 }

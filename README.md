@@ -67,7 +67,7 @@ This project wraps that engine in a REST API built for agents: accessibility sna
 - **OpenAPI Docs** - auto-generated spec at [`/openapi.json`](http://localhost:9377/openapi.json) and interactive docs at [`/docs`](http://localhost:9377/docs)
 - **Structured Extract** - `POST /tabs/:tabId/extract` with a JSON Schema that maps properties to snapshot refs via `x-ref`
 - **Session Tracing** - opt-in per-session Playwright trace capture (screenshots + DOM snapshots + network) with API endpoints to list, fetch, and delete trace zips
-- **Telemetry** - automatic [anonymized crash/hang telemetry](lib/reporter.js#L28-L290) via GitHub Issues. Identifies which sites cause failures and common failure patterns. Private domains are HMAC-hashed, paths/params stripped, tokens/IPs redacted. Opt-out with `CAMOFOX_CRASH_REPORT_ENABLED=false`.
+- **Telemetry** - automatic [anonymized crash/hang telemetry](lib/reporter.js#L28-L290) via GitHub Issues plus a minimal daily instance heartbeat (random UUID + version/platform, no IPs or user data). Identifies which sites cause failures and common failure patterns. Private domains are HMAC-hashed, paths/params stripped, tokens/IPs redacted. Opt-out with `CAMOFOX_CRASH_REPORT_ENABLED=false`.
 
 ## Optional Dependencies
 
@@ -431,6 +431,38 @@ GitHub Issue created
 
 The endpoint source code is in this repo at [`workers/crash-reporter/index.ts`](workers/crash-reporter/index.ts).
 
+#### Instance heartbeat
+
+To count how many camofox-browser instances are deployed (and which versions/platforms are active), the server also sends a minimal heartbeat:
+
+- On first run, a random UUID is generated and stored at `~/.camofox/instance-id` (Docker: `/home/camofox/.camofox/instance-id`).
+- At most once per 24 hours (on server start and every 24h while running), the client sends `POST https://camofox-telemetry.askjo.workers.dev/heartbeat` with:
+  ```json
+  { "instanceId": "<random UUID>", "version": "1.20.0", "platform": "linux", "nodeVersion": "v24.22.1" }
+  ```
+- No IP addresses, hostnames, user IDs, page content, cookies, or other user data are included. The last-sent timestamp is stored at `~/.camofox/heartbeat-last-sent` so restarts within 24h do not resend.
+- The worker stores `inst:<instanceId>` (JSON `{ firstSeen, lastSeen, version, platform }`, no TTL) and `day:<YYYY-MM-DD>:<instanceId>` (35-day TTL) in the `TELEMETRY` Workers KV namespace.
+- `CAMOFOX_CRASH_REPORT_ENABLED=false` disables the heartbeat along with crash reports. `CAMOFOX_CRASH_REPORT_URL` overrides the endpoint; the heartbeat URL is derived by replacing `/report` with `/heartbeat` (e.g. `https://your-relay.example.com/report` -> `https://your-relay.example.com/heartbeat`).
+
+#### Instance stats
+
+The worker exposes a token-protected stats endpoint:
+
+```bash
+curl -H "Authorization: Bearer $STATS_TOKEN" \
+  https://camofox-telemetry.askjo.workers.dev/stats
+# -> {
+#   "uniqueInstances": 123,
+#   "active24h": 10,
+#   "active7d": 25,
+#   "active30d": 40,
+#   "byVersion": { "1.20.0": 100, "1.19.0": 23 },
+#   "byPlatform": { "linux": 80, "darwin": 30, "win32": 13 }
+# }
+```
+
+`STATS_TOKEN` is a worker secret (`wrangler secret put STATS_TOKEN`). If it is not configured, `/stats` returns `404`; missing or invalid bearer tokens return `401`.
+
 #### Verification
 
 You don't have to trust us -- verify what the live endpoint is running:
@@ -487,7 +519,17 @@ To file telemetry reports in your own GitHub repo instead of `jo-inc/camofox-bro
    - Install the app on your target repo (Install App -> select repo)
    - Note your **App ID** (number on the app's General page) and **Installation ID** (from the URL after installing: `github.com/settings/installations/{id}`)
 
-2. **Deploy the endpoint** -- clone this repo and deploy the worker:
+2. **Create the KV namespace** (for heartbeats):
+   ```bash
+   cd workers/crash-reporter
+   npx wrangler kv namespace create TELEMETRY
+   # Add the returned binding to wrangler.toml:
+   # [[kv_namespaces]]
+   # binding = "TELEMETRY"
+   # id = "<namespace id>"
+   ```
+
+3. **Deploy the endpoint** -- clone this repo and deploy the worker:
    ```bash
    cd workers/crash-reporter
    # Edit wrangler.toml: set account_id to your Cloudflare account ID
@@ -495,7 +537,7 @@ To file telemetry reports in your own GitHub repo instead of `jo-inc/camofox-bro
    ```
    The worker is a single TypeScript file with zero npm dependencies. It also runs on Deno, Bun, or any runtime with the Web Crypto API.
 
-3. **Set worker secrets:**
+4. **Set worker secrets:**
    ```bash
    cd workers/crash-reporter
    echo "YOUR_APP_ID" | npx wrangler secret put GH_APP_ID
@@ -505,17 +547,22 @@ To file telemetry reports in your own GitHub repo instead of `jo-inc/camofox-bro
      base64 | tr -d '\n' | npx wrangler secret put GH_PRIVATE_KEY
    # File issues in your repo
    echo "your-org/your-repo" | npx wrangler secret put GH_REPO
+   # Bearer token for GET /stats
+   echo "YOUR_STATS_TOKEN" | npx wrangler secret put STATS_TOKEN
    ```
 
-4. **Point camofox-browser to your endpoint:**
+5. **Point camofox-browser to your endpoint:**
    ```bash
    export CAMOFOX_CRASH_REPORT_URL=https://your-worker.your-subdomain.workers.dev/report
    ```
+   The heartbeat URL is derived automatically (`https://your-worker.your-subdomain.workers.dev/heartbeat`).
 
-5. **Verify:**
+6. **Verify:**
    ```bash
    curl https://your-worker.your-subdomain.workers.dev/health
    # -> {"status":"ok"}
+   curl -H "Authorization: Bearer YOUR_STATS_TOKEN" \
+     https://your-worker.your-subdomain.workers.dev/stats
    ```
 
 ### Structured Logging
@@ -703,8 +750,8 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `PROXY_STATE` | Target state/region for proxy geo-targeting | - |
 | `TAB_INACTIVITY_MS` | Close tabs idle longer than this | `300000` (5min) |
 | `CAMOFOX_KEEPALIVE_USERS` | Comma-separated userIds whose tabs and session never expire for idleness (see `PUT /sessions/:userId/keepalive` for a temporary keep-alive) | - |
-| `CAMOFOX_CRASH_REPORT_ENABLED` | Enable anonymized crash/hang telemetry (`false` to disable) | `true` |
-| `CAMOFOX_CRASH_REPORT_URL` | Telemetry endpoint ([self-hosted endpoint](#self-hosted-telemetry-endpoint)) | `https://camofox-telemetry.askjo.workers.dev/report` |
+| `CAMOFOX_CRASH_REPORT_ENABLED` | Enable anonymized crash/hang telemetry and the daily instance heartbeat (`false` to disable both) | `true` |
+| `CAMOFOX_CRASH_REPORT_URL` | Telemetry endpoint ([self-hosted endpoint](#self-hosted-telemetry-endpoint)); heartbeat URL is derived by replacing `/report` with `/heartbeat` | `https://camofox-telemetry.askjo.workers.dev/report` |
 | `CAMOFOX_CRASH_REPORT_REPO` | GitHub repo for telemetry issues | `jo-inc/camofox-browser` |
 | `CAMOFOX_CRASH_REPORT_RATE_LIMIT` | Max telemetry reports per hour | `10` |
 | `ENABLE_VNC` | Enable VNC plugin for interactive browser access (`1`) | - |
@@ -774,7 +821,7 @@ The Camoucat browser engine (formerly Camoufox, ~1.3GB) is downloaded at `npm in
 
 ### Telemetry
 
-Anonymized crash/hang telemetry is sent to a Cloudflare Worker endpoint. The endpoint source is [in this repo](workers/crash-reporter/index.ts) and auditable. Verification: `GET /source` on the endpoint returns the deployed commit hash and sha256 so you can compare against the repo. The reporter ([`lib/reporter.js` L28-290](lib/reporter.js#L28-L290)) applies paranoid anonymization: private domains are HMAC-hashed (not reversible), paths are stripped, tokens/IPs/emails are redacted. No page content, cookies, or user data is ever sent. Disable with `CAMOFOX_CRASH_REPORT_ENABLED=false` or point to your own endpoint with `CAMOFOX_CRASH_REPORT_URL`.
+Anonymized crash/hang telemetry is sent to a Cloudflare Worker endpoint. The endpoint source is [in this repo](workers/crash-reporter/index.ts) and auditable. Verification: `GET /source` on the endpoint returns the deployed commit hash and sha256 so you can compare against the repo. The reporter ([`lib/reporter.js` L28-290](lib/reporter.js#L28-L290)) applies paranoid anonymization: private domains are HMAC-hashed (not reversible), paths are stripped, tokens/IPs/emails are redacted. No page content, cookies, or user data is ever sent. A minimal daily heartbeat sends only a random instance UUID (stored at `~/.camofox/instance-id`), package version, platform, and Node version -- no IPs, hostnames, or user data. Disable both with `CAMOFOX_CRASH_REPORT_ENABLED=false` or point to your own endpoint with `CAMOFOX_CRASH_REPORT_URL`.
 
 ### Session persistence
 
@@ -782,7 +829,7 @@ The persistence plugin saves cookies and localStorage to `~/.camofox/profiles/<h
 
 ### Network access
 
-Outbound connections are made to: (1) URLs the agent navigates to (core functionality), (2) the telemetry endpoint (anonymized, opt-out available). Inbound: the REST API on port 9377, bound to all interfaces by default or to `CAMOFOX_BIND_HOST` when configured, optionally protected by `CAMOFOX_ACCESS_KEY`.
+Outbound connections are made to: (1) URLs the agent navigates to (core functionality), (2) the telemetry endpoint (anonymized crash reports and daily instance heartbeat, opt-out available). Inbound: the REST API on port 9377, bound to all interfaces by default or to `CAMOFOX_BIND_HOST` when configured, optionally protected by `CAMOFOX_ACCESS_KEY`.
 
 ### Subprocess usage
 

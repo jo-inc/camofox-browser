@@ -95,6 +95,26 @@ describe('loadConfig', () => {
     expect(config.serverEnv.CAMOFOX_UPLOADS_DIR).toBe('/mounted/uploads');
   });
 
+  test('defaults the data directory to ~/.camofox', () => {
+    expect(loadConfig().dataDir).toBe(path.join(os.homedir(), '.camofox'));
+  });
+
+  test('forwards crash report telemetry settings to server subprocesses', () => {
+    process.env.CAMOFOX_CRASH_REPORT_ENABLED = 'false';
+    process.env.CAMOFOX_CRASH_REPORT_URL = 'https://relay.example.com/report';
+    process.env.CAMOFOX_CRASH_REPORT_REPO = 'example/repo';
+    process.env.CAMOFOX_CRASH_REPORT_RATE_LIMIT = '5';
+
+    const config = loadConfig();
+
+    expect(config.crashReportEnabled).toBe(false);
+    expect(config.crashReportUrl).toBe('https://relay.example.com/report');
+    expect(config.serverEnv.CAMOFOX_CRASH_REPORT_ENABLED).toBe('false');
+    expect(config.serverEnv.CAMOFOX_CRASH_REPORT_URL).toBe('https://relay.example.com/report');
+    expect(config.serverEnv.CAMOFOX_CRASH_REPORT_REPO).toBe('example/repo');
+    expect(config.serverEnv.CAMOFOX_CRASH_REPORT_RATE_LIMIT).toBe('5');
+  });
+
   test('configures and forwards the evaluate body size limit', () => {
     delete process.env.CAMOFOX_EVALUATE_MAX_BODY_SIZE;
     expect(loadConfig().evaluateMaxBodySize).toBe('1mb');
