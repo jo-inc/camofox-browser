@@ -109,7 +109,7 @@ describe('anonymize', () => {
   // ---- Tokens & secrets ----
 
   test('strips GitHub PATs (ghp_)', () => {
-    const result = anonymize('Auth failed with ghp_ABCDEFghijklmnopqrstuvwxyz0123456789AB');
+    const result = anonymize('Auth failed with ghp_TESTTESTTESTTESTTESTTESTTESTTESTTEST');
     expect(!result.includes('ghp_')).toBeTruthy();
     expect(result.includes('<token>')).toBeTruthy();
   });
@@ -120,7 +120,7 @@ describe('anonymize', () => {
   });
 
   test('strips Bearer tokens', () => {
-    const result = anonymize('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U');
+    const result = anonymize('Authorization: Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJ0ZXN0LWZpeHR1cmUiOnRydWV9.test-fixture-signature');
     expect(!result.includes('eyJ')).toBeTruthy();
     expect(result.includes('<token>')).toBeTruthy();
   });
@@ -150,7 +150,7 @@ describe('anonymize', () => {
   });
 
   test('strips Slack tokens', () => {
-    const result = anonymize('SLACK_TOKEN=xoxb-fake-test-token-placeholder');
+    const result = anonymize('SLACK_TOKEN=xoxb-TESTFIXTURE');
     expect(!result.includes('xoxb')).toBeTruthy();
   });
 
@@ -227,7 +227,7 @@ describe('anonymize', () => {
     const stack = `Error: Navigation timeout of 30000ms exceeded
     at navigate (/Users/pradeep/personal/camofox-browser/server.js:1500:15)
     at processRequest (/Users/pradeep/personal/camofox-browser/server.js:800:10)
-    url: https://super-secret-dashboard.internal.corp.com/page?auth=ghp_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+    url: https://super-secret-dashboard.internal.corp.com/page?auth=ghp_TESTTESTTESTTESTTESTTESTTESTTESTTEST
     proxy: http://user:pass@192.168.1.50:8080
     machine: e784079b295268
     env: BROWSER_TOKEN=sk-abcdefghijklmnopqrstuvwxyz1234567890abcd`;
@@ -262,7 +262,7 @@ describe('anonymize', () => {
   test('handles JSON-serialized error context', () => {
     const ctx = JSON.stringify({
       url: 'https://internal.corp.com/api',
-      headers: { Authorization: 'Bearer eyJhbGciOiJSUzI1NiJ9.secretpayload' },
+      headers: { Authorization: 'Bearer eyJhbGciOiJub25lIn0.test-fixture-payload' },
       proxy: 'socks5://admin:hunter2@10.0.0.5:1080',
     });
     const result = anonymize(ctx);
