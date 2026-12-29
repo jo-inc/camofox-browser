@@ -10,7 +10,7 @@
  *
  * Registers:
  *   POST /tabs/:tabId/capture-network  -- capture responses (with bodies)
- *   POST /tabs/:tabId/capture-requests -- capture outgoing requests (with post data)
+ *   POST /tabs/:tabId/capture-requests -- capture outgoing requests (with post data; headers opt-in)
  */
 
 import express from 'express';
@@ -104,12 +104,12 @@ export function register(app, ctx) {
 
   ctx.plugin.registerTool({
     name: 'camofox_network_capture_requests',
-    description: `Capture the network requests (URL, method, post data, headers) a Camoufox tab sends whose URL matches a pattern. Headers can include cookies and tokens; set includeHeaders to false to leave them out. ${CAPTURE_TIMING}`,
+    description: `Capture the network requests (URL, method, post data, optional headers) a Camoufox tab sends whose URL matches a pattern. Headers are off by default; set includeHeaders to true to include them, since they may contain cookies and tokens. ${CAPTURE_TIMING}`,
     inputSchema: {
       type: 'object',
       properties: {
         ...captureProperties(REQUEST_MAX_BODY_BYTES_DEFAULT),
-        includeHeaders: { type: 'boolean', default: true, description: 'Include request headers' },
+        includeHeaders: { type: 'boolean', default: false, description: 'Include request headers (may contain cookies and tokens)' },
       },
       required: ['tabId'],
     },

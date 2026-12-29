@@ -70,8 +70,14 @@ describe('parseCaptureParams', () => {
       durationMs: 15000,
       maxCaptures: 100,
       maxBodyBytes: 1000000,
-      includeHeaders: true,
+      includeHeaders: false,
     });
+  });
+
+  test('includes headers only when explicitly requested', () => {
+    const result = parseCaptureParams({ userId: 'u1', includeHeaders: true });
+    expect(result.ok).toBe(true);
+    expect(result.params.includeHeaders).toBe(true);
   });
 
   test('honours the per-route maxBodyBytes default', () => {

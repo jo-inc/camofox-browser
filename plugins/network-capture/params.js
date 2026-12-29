@@ -90,7 +90,8 @@ export function parseCaptureParams(body = {}, opts = {}) {
   });
   if (!maxBodyBytes.ok) return maxBodyBytes;
 
-  const includeHeaders = validateOptionalBoolean('includeHeaders', body.includeHeaders, true);
+  // Request headers carry cookies and tokens, so they are opt-in.
+  const includeHeaders = validateOptionalBoolean('includeHeaders', body.includeHeaders, false);
   if (!includeHeaders.ok) return includeHeaders;
 
   return {

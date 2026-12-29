@@ -622,7 +622,7 @@ Disabled by default. Enable with `ENABLE_NETWORK_CAPTURE=1` or `"network-capture
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `POST` | `/tabs/:id/capture-network` | Capture responses (URL, status, body) matching `urlPattern` for `durationMs` |
-| `POST` | `/tabs/:id/capture-requests` | Capture outgoing requests (URL, method, post data, headers) matching `urlPattern` for `durationMs` |
+| `POST` | `/tabs/:id/capture-requests` | Capture outgoing requests (URL, method, post data; headers off by default) matching `urlPattern` for `durationMs` |
 
 ### Server
 

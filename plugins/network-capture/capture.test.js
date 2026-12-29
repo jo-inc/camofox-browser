@@ -204,10 +204,11 @@ describe('captureResponses', () => {
 });
 
 describe('captureRequests', () => {
-  test('captures matching requests with body and headers', async () => {
+  test('captures matching requests with body and headers when includeHeaders is true', async () => {
     const page = fakePage();
     const result = await captureRequests(page, {
       ...baseOpts,
+      includeHeaders: true,
       sleep: async () => {
         page.emit('request', fakeRequest('https://x.test/graphql', {
           postData: '{"query":"{me}"}',
@@ -238,15 +239,19 @@ describe('captureRequests', () => {
     expect(result.captures[0].body).toBe('中'.repeat(341) + TRUNCATED_MARKER);
   });
 
-  test('omits headers when includeHeaders is false', async () => {
+  test.each([
+    ['by default', undefined],
+    ['when includeHeaders is false', false],
+  ])('omits headers %s', async (_label, includeHeaders) => {
     const page = fakePage();
-    const result = await captureRequests(page, {
+    const opts = {
       ...baseOpts,
-      includeHeaders: false,
       sleep: async () => {
         page.emit('request', fakeRequest('https://x.test/graphql', { headers: { cookie: 'secret' } }));
       },
-    });
+    };
+    if (includeHeaders !== undefined) opts.includeHeaders = includeHeaders;
+    const result = await captureRequests(page, opts);
 
     expect(result.captures[0].headers).toEqual({});
   });

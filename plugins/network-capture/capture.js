@@ -127,7 +127,7 @@ export async function captureRequests(page, opts) {
     durationMs,
     maxBodyBytes,
     maxCaptures,
-    includeHeaders = true,
+    includeHeaders = false,
     sleep = defaultSleep,
   } = opts;
 

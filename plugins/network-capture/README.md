@@ -46,12 +46,12 @@ curl -X POST http://localhost:9377/tabs/$TAB/capture-network \
 
 ### `POST /tabs/:tabId/capture-requests`
 
-Captures outgoing requests.
+Captures outgoing requests. Request headers are left out by default because they can contain cookies and tokens; pass `"includeHeaders": true` to include them.
 
 ```json
 {
   "ok": true,
-  "captures": [{ "url": "https://example.com/graphql", "method": "POST", "len": 92, "body": "{\"query\":...}", "headers": { "content-type": "application/json" } }],
+  "captures": [{ "url": "https://example.com/graphql", "method": "POST", "len": 92, "body": "{\"query\":...}", "headers": {} }],
   "captureCount": 1,
   "droppedByLimit": 0
 }
@@ -77,7 +77,7 @@ A call returns only when the window closes, so the traffic has to happen meanwhi
 | `durationMs` | number | `15000` | 100–60000 | Capture window |
 | `maxCaptures` | number | `100` | 1–500 | Further matches are counted in `droppedByLimit` |
 | `maxBodyBytes` | number | `1000000` (responses), `200000` (requests) | 1024–5000000 | Longer bodies are cut and end with `__TRUNCATED__` |
-| `includeHeaders` | boolean | `true` | — | `capture-requests` only |
+| `includeHeaders` | boolean | `false` | — | `capture-requests` only. Opt-in; headers may contain cookies and tokens |
 
 Invalid input returns `400` with `{ error, code }`. An unknown tab returns `404`.
 

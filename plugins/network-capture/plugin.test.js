@@ -181,6 +181,9 @@ describe('network-capture routes (fake ctx)', () => {
     expect(defs.map((d) => d.name)).toEqual(['camofox_network_capture_responses', 'camofox_network_capture_requests']);
     expect(specs.map((s) => `${s.method} ${s.path}`)).toEqual(['POST /tabs/tab1/capture-network', 'POST /tabs/tab1/capture-requests']);
     for (const spec of specs) expect(spec.body).toEqual({ urlPattern: 'api', userId: 'u1' });
+    const requestsTool = defs.find((d) => d.name === 'camofox_network_capture_requests');
+    expect(requestsTool.inputSchema.properties.includeHeaders).toMatchObject({ type: 'boolean', default: false });
+    expect(requestsTool.description).toMatch(/off by default/i);
   });
 
   test('capture-requests returns matching requests from the tab page', async () => {
@@ -205,10 +208,29 @@ describe('network-capture routes (fake ctx)', () => {
     expect(status).toBe(200);
     expect(data).toMatchObject({ ok: true, captureCount: 1, droppedByLimit: 0 });
     expect(data.captures[0]).toMatchObject({ url: 'https://x.test/api/items', method: 'POST', body: '{"q":1}' });
+    expect(data.captures[0].headers).toEqual({});
     expect(page.listenerCount('request')).toBe(0);
     expect(tabState).toMatchObject({ toolCalls: 1, consecutiveTimeouts: 0, consecutiveFailures: 0 });
     expect(session.lastAccess).toBeGreaterThan(0);
     expect(emitted).toEqual([{ userId: 'u1', tabId: 'tab1', captureCount: 1 }]);
+  });
+
+  test('capture-requests includes headers only when includeHeaders is true', async () => {
+    const { routes, page } = setup();
+    const pending = call(routes.get('/tabs/:tabId/capture-requests'), { tabId: 'tab1' }, {
+      userId: 'u1', urlPattern: 'api', durationMs: 100, includeHeaders: true,
+    });
+    await new Promise((r) => setImmediate(r));
+    page.emit('request', {
+      url: () => 'https://x.test/api/items',
+      method: () => 'GET',
+      postData: () => null,
+      headers: () => ({ cookie: 'session=secret' }),
+    });
+
+    const { status, data } = await pending;
+    expect(status).toBe(200);
+    expect(data.captures[0].headers).toEqual({ cookie: 'session=secret' });
   });
 
   test('capture-network returns 404 for a tab of another session', async () => {
