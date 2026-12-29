@@ -72,12 +72,13 @@ describe('network-capture routes (server)', () => {
 
   afterAll(async () => {
     if (!serverProcess) return;
-    await new Promise((resolve) => {
-      serverProcess.on('close', resolve);
-      serverProcess.kill('SIGTERM');
-      setTimeout(() => { serverProcess.kill('SIGKILL'); resolve(); }, 5000);
-    });
+    const proc = serverProcess;
     serverProcess = null;
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => { proc.kill('SIGKILL'); resolve(); }, 5000);
+      proc.on('close', () => { clearTimeout(timer); resolve(); });
+      proc.kill('SIGTERM');
+    });
   }, 30000);
 
   describe.each([
