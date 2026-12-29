@@ -236,17 +236,26 @@ function parseVersion(version: string): [number, number, number] | null {
   return parts;
 }
 
+function compareToMinVersion(version: string): number | null {
+  const parts = parseVersion(version);
+  const min = parseVersion(MIN_VERSION);
+  if (!parts || !min) return null;
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] !== min[i]) return parts[i] - min[i];
+  }
+  return 0;
+}
+
 function isVersionAllowed(version?: string): boolean {
   if (!version) return false;
-  const parts = parseVersion(version);
-  if (!parts) return false;
-  const min = parseVersion(MIN_VERSION);
-  if (!min) return false;
-  for (let i = 0; i < 3; i++) {
-    if (parts[i] > min[i]) return true;
-    if (parts[i] < min[i]) return false;
-  }
-  return true; // equal
+  const cmp = compareToMinVersion(version);
+  return cmp !== null && cmp >= 0;
+}
+
+function isOutdatedVersion(version: unknown): boolean {
+  if (typeof version !== "string") return false;
+  const cmp = compareToMinVersion(version);
+  return cmp !== null && cmp < 0;
 }
 
 const BODY_HEADER = "> Auto-reported by camofox-crash-reporter. All data is anonymized.";
@@ -719,6 +728,13 @@ export default {
       } catch {
         logEvent({ type: "report", outcome: "invalid_json" });
         return Response.json({ error: "invalid json" }, { status: 400, headers: cors });
+      }
+      const parsedVersion = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).version
+        : undefined;
+      if (isOutdatedVersion(parsedVersion)) {
+        logEvent({ type: "report", version: parsedVersion, outcome: "ignored_old_version" });
+        return new Response(null, { status: 204, headers: cors });
       }
       const payload = validatePayload(parsed);
       if (!payload) {

@@ -5,7 +5,8 @@
  * No fs reads in this file (scanner isolation: no file I/O + network import).
  * File-reading tests (source structure, secrets, config) are in noSecrets.test.js.
  */
-import { describe, test, expect, beforeAll } from '@jest/globals';
+import { describe, test, expect, beforeAll, jest } from '@jest/globals';
+import { loadWorker } from '../helpers/loadWorker.js';
 
 // ============================================================================
 // Payload validation rules (mirrored from workers/crash-reporter/index.ts)
@@ -553,6 +554,119 @@ describe('payload validation', () => {
     const leak = makePayload({ type: 'leak:native-memory', version: '1.18.1' });
     const crash = makePayload({ type: 'Error' });
     expect(validatePayload({ ...crash, signature: leak.signature, title: `[${leak.signature}] Error: boom` })).toBeNull();
+  });
+});
+
+// ============================================================================
+// Worker /report route: old-version handling
+// ============================================================================
+
+describe('/report old-version handling', () => {
+  let worker;
+  let ipCounter = 0;
+
+  beforeAll(async () => {
+    worker = await loadWorker();
+  });
+
+  function postReport(payload, env = {}) {
+    ipCounter += 1;
+    return worker.fetch(new Request('https://relay.example.com/report', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': `198.51.100.${ipCounter}`,
+      },
+      body: JSON.stringify(payload),
+    }), {
+      GH_APP_ID: '123',
+      GH_INSTALL_ID: '456',
+      GH_PRIVATE_KEY: 'not-used',
+      ...env,
+    });
+  }
+
+  async function makeTestPrivateKey() {
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify'],
+    );
+    const der = await crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
+    return Buffer.from(new Uint8Array(der)).toString('base64');
+  }
+
+  test('returns 204 with no body for valid payloads from versions below MIN_VERSION', async () => {
+    const originalFetch = globalThis.fetch;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    globalThis.fetch = async () => { throw new Error('unexpected network call'); };
+    try {
+      for (const version of ['1.9.9', '1.7.2', '1.9.9-beta.1']) {
+        const res = await postReport(makePayload({ type: 'leak:native-memory', version }));
+        expect(res.status).toBe(204);
+        expect(await res.text()).toBe('');
+      }
+      expect(logSpy.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+        { type: 'report', version: '1.9.9', outcome: 'ignored_old_version' },
+        { type: 'report', version: '1.7.2', outcome: 'ignored_old_version' },
+        { type: 'report', version: '1.9.9-beta.1', outcome: 'ignored_old_version' },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      logSpy.mockRestore();
+    }
+  });
+
+  test('keeps 400 for malformed versions and genuinely invalid payloads', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      for (const version of ['1.9', 'v1.9.9', '1.9.9.9', 'unknown']) {
+        const res = await postReport(makePayload({ version }));
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: 'invalid payload' });
+      }
+      const missingVersion = makePayload();
+      delete missingVersion.version;
+      const res = await postReport(missingVersion);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'invalid payload' });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  test('accepts MIN_VERSION (1.10.0) and creates an issue', async () => {
+    const originalFetch = globalThis.fetch;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/access_tokens')) {
+        return { ok: true, json: async () => ({ token: 'ghs_test' }) };
+      }
+      if (String(url).includes('/search/issues')) {
+        return { ok: true, json: async () => ({ items: [] }) };
+      }
+      if (String(url).endsWith('/issues')) {
+        return { ok: true, json: async () => ({ html_url: 'https://github.com/jo-inc/camofox-browser/issues/1' }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    try {
+      const env = { GH_PRIVATE_KEY: await makeTestPrivateKey() };
+      const res = await postReport(makePayload({ type: 'leak:native-memory', version: '1.10.0' }), env);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        status: 'created',
+        url: 'https://github.com/jo-inc/camofox-browser/issues/1',
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      logSpy.mockRestore();
+    }
   });
 });
 
