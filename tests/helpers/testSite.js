@@ -207,6 +207,41 @@ function createTestApp() {
     res.json({ count: slowSubmits.get(String(req.query.id || '')) || 0 });
   });
 
+  // A button whose handler blocks the page for longer than a click's timeout
+  // and navigates nowhere: counts each click per id. With ?overlay=ms, a
+  // full-page overlay covers the button for that long first.
+  const slowHandlerClicks = new Map();
+  app.get('/slow-handler', (req, res) => {
+    const id = encodeURIComponent(String(req.query.id || ''));
+    const overlay = Number(req.query.overlay) || 0;
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Slow Handler</title></head>
+      <body>
+        <button id="slowHandler">Pay</button>
+        ${overlay ? '<div id="overlay" style="position:fixed;inset:0">Loading</div>' : ''}
+        <script>
+          document.getElementById('slowHandler').addEventListener('click', () => {
+            navigator.sendBeacon('/slow-handler-click?id=${id}');
+            const start = Date.now();
+            while (Date.now() - start < 4500);
+          });
+          setTimeout(() => document.getElementById('overlay')?.remove(), ${overlay});
+        </script>
+      </body></html>
+    `);
+  });
+
+  app.post('/slow-handler-click', (req, res) => {
+    const id = String(req.query.id || '');
+    slowHandlerClicks.set(id, (slowHandlerClicks.get(id) || 0) + 1);
+    res.status(204).end();
+  });
+
+  app.get('/slow-handler-count', (req, res) => {
+    res.json({ count: slowHandlerClicks.get(String(req.query.id || '')) || 0 });
+  });
+
   app.get('/structure', (req, res) => {
     res.send(`
       <!DOCTYPE html>
