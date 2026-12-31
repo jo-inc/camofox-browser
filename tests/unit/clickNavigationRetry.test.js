@@ -16,7 +16,7 @@ import { describe, test, expect, jest } from '@jest/globals';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import { createNavigationCheck, createClickNavigated } from '../../lib/click-navigation.js';
+import { createNavigationCheck, createClickNavigated, clickWasSent } from '../../lib/click-navigation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverSrc = readFileSync(join(__dirname, '../../server.js'), 'utf8');
@@ -291,6 +291,48 @@ describe('createClickNavigated', () => {
     const clickNavigated = createClickNavigated(navigatedSinceClick, () => 5000, jest.fn());
     await expect(clickNavigated(new Error(message))).resolves.toBe(true);
     expect(navigatedSinceClick).toHaveBeenCalledWith(1000);
+  });
+});
+
+describe('a click that was sent but whose handler outlasts the timeout', () => {
+  const log = (...lines) => new Error(['locator.click: Timeout 3000ms exceeded.', 'Call log:', ...lines].join('\n'));
+  const attempt = [
+    "  - waiting for locator('#pay')",
+    '    - locator resolved to <button id="pay">Pay</button>',
+    '  - attempting click action',
+    '    - waiting for element to be visible, enabled and stable',
+  ];
+  const sent = [
+    '    - element is visible, enabled and stable',
+    '    - scrolling into view if needed',
+    '    - done scrolling',
+    '    - performing click action',
+  ];
+  const intercepted = [
+    '    - <div id="overlay">Loading</div> intercepts pointer events',
+    '  - retrying click action',
+    '    - waiting 500ms',
+  ];
+
+  test.each([
+    ['sent on the first attempt', log(...attempt, ...sent), true],
+    ['intercepted, then sent', log(...attempt, ...intercepted, ...sent), true],
+    ['still intercepted', log(...attempt, ...intercepted), false],
+    ['blocked by Playwright after the mouse events', log(...attempt, ...sent, ...intercepted), false],
+    ['stuck before the mouse events', log(...attempt), false],
+    ['no call log', new Error('locator.click: Timeout 3000ms exceeded.'), false],
+    ['no error', undefined, false],
+  ])('%s', async (_label, err, expected) => {
+    expect(clickWasSent(err)).toBe(expected);
+    const noNavigation = jest.fn(async () => false);
+    await expect(createClickNavigated(noNavigation, () => 5000, jest.fn())(err)).resolves.toBe(expected);
+  });
+
+  test('/act checks it on its normal and forced clicks', () => {
+    const act = serverSrc.slice(serverSrc.indexOf("app.post('/act'"));
+    expect(act).toMatch(/await locator\.click\(options\);\s*\} catch \(err\) \{\s*if \(!clickWasSent\(err\)\) throw err;/);
+    expect(act).toContain('await click(clickOpts);');
+    expect(act).toContain('await click({ ...clickOpts, force: true });');
   });
 });
 

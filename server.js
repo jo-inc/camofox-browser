@@ -74,7 +74,7 @@ import { createKeepAlive, validKeepaliveMinutes, KEEPALIVE_DEFAULT_MINUTES, KEEP
 import { evaluateWorldError, sourceForWorld } from './lib/evaluate-world.js';
 import { snapshotOwnedBrowserProcesses, survivingOwnedBrowserProcesses, completedBrowserProfilePaths } from './lib/process-ownership.js';
 import { killWindowsProcessTree, refreshWindowsProcesses } from './lib/windows-processes.js';
-import { createNavigationCheck, createClickNavigated } from './lib/click-navigation.js';
+import { createNavigationCheck, createClickNavigated, clickWasSent } from './lib/click-navigation.js';
 import { createClickFallbacks } from './lib/click-fallbacks.js';
 import {
   safePageUrl, urlDomain, hashIdentifier,
@@ -8786,11 +8786,20 @@ app.post('/act', async (req, res) => {
             const clickOpts = { timeout: 3000 };
             if (doubleClick) clickOpts.clickCount = 2;
             
+            const click = async (options) => {
+              try {
+                await locator.click(options);
+              } catch (err) {
+                if (!clickWasSent(err)) throw err;
+                log('info', 'click was sent despite a click error, not retrying', { error: err.message.slice(0, 120) });
+              }
+            };
+
             try {
-              await locator.click(clickOpts);
+              await click(clickOpts);
             } catch (err) {
               if (err.message.includes('intercepts pointer events')) {
-                await locator.click({ ...clickOpts, force: true });
+                await click({ ...clickOpts, force: true });
               } else {
                 throw err;
               }
