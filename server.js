@@ -10,7 +10,7 @@ import { getSearchFallbacks } from './lib/search-fallbacks.js';
 import { hasGoogleOrganicResults } from './lib/google-serp.js';
 import { serpResultBlock, serpSnippet } from './lib/google-serp.js';
 import { loadConfig } from './lib/config.js';
-import { contextIdentityOptions, launchLocale } from './lib/browser-identity.js';
+import { contextIdentityOptions, launchIdentityOptions } from './lib/browser-identity.js';
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
 import { createFlyHelpers } from './lib/fly.js';
 import { createPluginEvents, loadPlugins, typeEventPayload, createToolRegistry, pluginToolsHandler } from './lib/plugins.js';
@@ -1388,7 +1388,7 @@ async function launchBrowserInstance() {
         enable_cache: true,
         proxy: launchProxy,
         geoip: !!launchProxy,
-        locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
+        ...launchIdentityOptions({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
         virtual_display: vdDisplay,
         main_world_eval: true,
         screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,

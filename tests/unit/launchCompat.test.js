@@ -68,7 +68,9 @@ describe('launch compatibility source contract', () => {
     expect(sessionContextOptions).toContain('contextIdentityOptions({');
     expect(sessionContextOptions).not.toContain('geolocation:');
     expect(sessionContextOptions).not.toContain('37.7749');
-    expect(launchBrowser).toContain('locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity })');
+    expect(sessionContextOptions).not.toMatch(/\blocale\s*:/);
+    expect(launchBrowser).toContain('...launchIdentityOptions({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity })');
+    expect(launchBrowser).not.toMatch(/\blocale\s*:/);
   });
 
   test('uses a real desktop window only when interactive desktop mode is explicit', () => {
