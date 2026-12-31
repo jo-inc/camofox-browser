@@ -1,26 +1,63 @@
 /**
- * Cloudflare Worker relay for camofox-browser crash reports.
+ * Cloudflare Worker relay for camofox-browser crash reports and instance heartbeats.
  *
  * Accepts anonymized crash/hang/stall reports from clients and files them as
  * GitHub Issues using a GitHub App. The private key lives here as an env secret
  * -- never shipped in the npm package.
  *
+ * Also accepts a minimal daily instance heartbeat (random UUID + version +
+ * platform + node version) and stores it in Workers KV so we can count unique
+ * instances and active instances. No IPs or user data are stored.
+ *
  * Routes:
- *   POST /report  -- file or deduplicate a crash report
- *   GET  /source  -- returns { commit, sha256 } for verification
- *   GET  /health  -- health check
+ *   POST /report    -- file or deduplicate a crash report
+ *   POST /heartbeat -- record a daily instance heartbeat (KV)
+ *   GET  /stats     -- instance stats (requires STATS_TOKEN bearer token)
+ *   GET  /source    -- returns { commit, sha256 } for verification
+ *   GET  /health    -- health check
  *
  * Env secrets (set via `wrangler secret put`):
- *   GH_APP_ID, GH_INSTALL_ID, GH_PRIVATE_KEY
+ *   GH_APP_ID, GH_INSTALL_ID, GH_PRIVATE_KEY, STATS_TOKEN
+ *
+ * KV binding:
+ *   TELEMETRY -- inst:<uuid> (JSON, no TTL) and day:<YYYY-MM-DD>:<uuid> (35d TTL)
  *
  * Source: https://github.com/jo-inc/camofox-browser/blob/main/workers/crash-reporter/index.ts
  */
+
+interface KVListKey {
+  name: string;
+  metadata?: Record<string, unknown> | null;
+}
+
+interface KVListResult {
+  keys: KVListKey[];
+  list_complete: boolean;
+  cursor?: string;
+}
+
+interface KVNamespace {
+  get(key: string): Promise<string | null>;
+  put(
+    key: string,
+    value: string,
+    options?: { expirationTtl?: number; metadata?: Record<string, unknown> },
+  ): Promise<void>;
+  list(options?: { prefix?: string; cursor?: string }): Promise<KVListResult>;
+}
 
 interface Env {
   GH_APP_ID: string;
   GH_INSTALL_ID: string;
   GH_PRIVATE_KEY: string;
   GH_REPO?: string; // default: jo-inc/camofox-browser
+  TELEMETRY?: KVNamespace;
+  STATS_TOKEN?: string;
+}
+
+// --- Structured logging (no IPs, no secrets) ---
+function logEvent(event: Record<string, unknown>): void {
+  console.log(JSON.stringify(event));
 }
 
 // --- Rate limiting (in-memory, per-isolate) ---
@@ -37,6 +74,26 @@ function rateLimit(ip: string): boolean {
   if (ipBuckets.size > 1000) {
     for (const [key, ts] of ipBuckets) {
       if (!ts.some((t) => t > now - 3_600_000)) ipBuckets.delete(key);
+    }
+  }
+  return true;
+}
+
+// Separate per-IP bucket for heartbeats so a busy relay host with many
+// instances is not throttled by the crash-report limit (and vice versa).
+const heartbeatBuckets = new Map<string, number[]>();
+const MAX_HEARTBEATS_PER_IP_PER_HOUR = 600;
+
+function heartbeatRateLimit(ip: string): boolean {
+  const now = Date.now();
+  let timestamps = heartbeatBuckets.get(ip) || [];
+  timestamps = timestamps.filter((t) => t > now - 3_600_000);
+  if (timestamps.length >= MAX_HEARTBEATS_PER_IP_PER_HOUR) return false;
+  timestamps.push(now);
+  heartbeatBuckets.set(ip, timestamps);
+  if (heartbeatBuckets.size > 1000) {
+    for (const [key, ts] of heartbeatBuckets) {
+      if (!ts.some((t) => t > now - 3_600_000)) heartbeatBuckets.delete(key);
     }
   }
   return true;
@@ -179,17 +236,26 @@ function parseVersion(version: string): [number, number, number] | null {
   return parts;
 }
 
+function compareToMinVersion(version: string): number | null {
+  const parts = parseVersion(version);
+  const min = parseVersion(MIN_VERSION);
+  if (!parts || !min) return null;
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] !== min[i]) return parts[i] - min[i];
+  }
+  return 0;
+}
+
 function isVersionAllowed(version?: string): boolean {
   if (!version) return false;
-  const parts = parseVersion(version);
-  if (!parts) return false;
-  const min = parseVersion(MIN_VERSION);
-  if (!min) return false;
-  for (let i = 0; i < 3; i++) {
-    if (parts[i] > min[i]) return true;
-    if (parts[i] < min[i]) return false;
-  }
-  return true; // equal
+  const cmp = compareToMinVersion(version);
+  return cmp !== null && cmp >= 0;
+}
+
+function isOutdatedVersion(version: unknown): boolean {
+  if (typeof version !== "string") return false;
+  const cmp = compareToMinVersion(version);
+  return cmp !== null && cmp < 0;
 }
 
 const BODY_HEADER = "> Auto-reported by camofox-crash-reporter. All data is anonymized.";
@@ -330,6 +396,151 @@ function validatePayload(data: unknown): CrashReport | null {
   return report;
 }
 
+function extractPlatform(body: string): string {
+  const match = /^- \*\*platform:\*\* ([a-z0-9]+)$/m.exec(body);
+  return match ? match[1] : "unknown";
+}
+
+// --- Heartbeat validation + storage ---
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const HEARTBEAT_PLATFORM_RE = /^[a-z0-9_-]{1,32}$/i;
+const NODE_VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const HEARTBEAT_KEYS = new Set(["instanceId", "version", "platform", "nodeVersion"]);
+const DAY_TTL_SECONDS = 35 * 24 * 60 * 60;
+
+interface Heartbeat {
+  instanceId: string;
+  version: string;
+  platform: string;
+  nodeVersion: string;
+}
+
+function validateHeartbeat(data: unknown): Heartbeat | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const d = data as Record<string, unknown>;
+  for (const key of Object.keys(d)) {
+    if (!HEARTBEAT_KEYS.has(key)) return null;
+  }
+  if (typeof d.instanceId !== "string" || !UUID_RE.test(d.instanceId)) return null;
+  if (typeof d.version !== "string" || d.version.length > 64 || !SEMVER_RE.test(d.version)) return null;
+  if (typeof d.platform !== "string" || !HEARTBEAT_PLATFORM_RE.test(d.platform)) return null;
+  if (typeof d.nodeVersion !== "string" || d.nodeVersion.length > 32 || !NODE_VERSION_RE.test(d.nodeVersion)) return null;
+  return {
+    instanceId: d.instanceId.toLowerCase(),
+    version: d.version,
+    platform: d.platform.toLowerCase(),
+    nodeVersion: d.nodeVersion,
+  };
+}
+
+async function recordHeartbeat(kv: KVNamespace, hb: Heartbeat, now: Date): Promise<void> {
+  const nowIso = now.toISOString();
+  const instKey = `inst:${hb.instanceId}`;
+  let firstSeen = nowIso;
+  const existingRaw = await kv.get(instKey);
+  if (existingRaw) {
+    try {
+      const existing = JSON.parse(existingRaw) as { firstSeen?: unknown };
+      if (typeof existing.firstSeen === "string" && existing.firstSeen) firstSeen = existing.firstSeen;
+    } catch {
+      // Corrupt record -- overwrite with a fresh one.
+    }
+  }
+  const record = {
+    firstSeen,
+    lastSeen: nowIso,
+    version: hb.version,
+    platform: hb.platform,
+  };
+  await kv.put(instKey, JSON.stringify(record), {
+    metadata: { version: hb.version, platform: hb.platform, lastSeen: nowIso },
+  });
+  const day = nowIso.slice(0, 10);
+  await kv.put(`day:${day}:${hb.instanceId}`, "1", { expirationTtl: DAY_TTL_SECONDS });
+}
+
+async function listAllKeys(kv: KVNamespace, prefix: string): Promise<KVListKey[]> {
+  const keys: KVListKey[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list({ prefix, cursor });
+    keys.push(...page.keys);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return keys;
+}
+
+interface InstanceStats {
+  uniqueInstances: number;
+  active24h: number;
+  active7d: number;
+  active30d: number;
+  byVersion: Record<string, number>;
+  byPlatform: Record<string, number>;
+}
+
+async function computeStats(kv: KVNamespace, now: Date): Promise<InstanceStats> {
+  const keys = await listAllKeys(kv, "inst:");
+  const nowMs = now.getTime();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const stats: InstanceStats = {
+    uniqueInstances: keys.length,
+    active24h: 0,
+    active7d: 0,
+    active30d: 0,
+    byVersion: {},
+    byPlatform: {},
+  };
+
+  for (const key of keys) {
+    let version: string | null = null;
+    let platform: string | null = null;
+    let lastSeen: string | null = null;
+    const meta = key.metadata;
+    if (meta && typeof meta === "object") {
+      if (typeof meta.version === "string") version = meta.version;
+      if (typeof meta.platform === "string") platform = meta.platform;
+      if (typeof meta.lastSeen === "string") lastSeen = meta.lastSeen;
+    }
+    if (!version || !platform || !lastSeen) {
+      const raw = await kv.get(key.name);
+      if (raw) {
+        try {
+          const rec = JSON.parse(raw) as Record<string, unknown>;
+          if (!version && typeof rec.version === "string") version = rec.version;
+          if (!platform && typeof rec.platform === "string") platform = rec.platform;
+          if (!lastSeen && typeof rec.lastSeen === "string") lastSeen = rec.lastSeen;
+        } catch {
+          // Ignore corrupt record; count under "unknown".
+        }
+      }
+    }
+    const v = version || "unknown";
+    const p = platform || "unknown";
+    stats.byVersion[v] = (stats.byVersion[v] || 0) + 1;
+    stats.byPlatform[p] = (stats.byPlatform[p] || 0) + 1;
+    const ts = lastSeen ? Date.parse(lastSeen) : NaN;
+    if (Number.isFinite(ts)) {
+      const age = nowMs - ts;
+      if (age <= dayMs) stats.active24h++;
+      if (age <= 7 * dayMs) stats.active7d++;
+      if (age <= 30 * dayMs) stats.active30d++;
+    }
+  }
+  return stats;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
 // --- Issue creation ---
 interface ExistingIssue {
   number: number;
@@ -427,15 +638,75 @@ export default {
       }, { headers: cors });
     }
 
+    // POST /heartbeat
+    if (url.pathname === "/heartbeat" && request.method === "POST") {
+      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+      if (!heartbeatRateLimit(ip)) {
+        logEvent({ type: "heartbeat", outcome: "rate_limited" });
+        return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
+      }
+
+      let payload: Heartbeat | null;
+      try {
+        payload = validateHeartbeat(await request.json());
+      } catch {
+        logEvent({ type: "heartbeat", outcome: "invalid_json" });
+        return Response.json({ error: "invalid json" }, { status: 400, headers: cors });
+      }
+      if (!payload) {
+        logEvent({ type: "heartbeat", outcome: "invalid_payload" });
+        return Response.json({ error: "invalid payload" }, { status: 400, headers: cors });
+      }
+      if (!env.TELEMETRY) {
+        logEvent({ type: "heartbeat", version: payload.version, platform: payload.platform, outcome: "storage_unavailable" });
+        return Response.json({ error: "storage unavailable" }, { status: 503, headers: cors });
+      }
+
+      try {
+        await recordHeartbeat(env.TELEMETRY, payload, new Date());
+        logEvent({ type: "heartbeat", version: payload.version, platform: payload.platform, outcome: "recorded" });
+        return Response.json({ status: "ok" }, { headers: cors });
+      } catch {
+        logEvent({ type: "heartbeat", version: payload.version, platform: payload.platform, outcome: "storage_error" });
+        return Response.json({ error: "storage error" }, { status: 500, headers: cors });
+      }
+    }
+
+    // GET /stats
+    if (url.pathname === "/stats" && request.method === "GET") {
+      if (!env.STATS_TOKEN) {
+        return Response.json({ error: "not found" }, { status: 404, headers: cors });
+      }
+      const auth = request.headers.get("Authorization") || "";
+      const match = /^Bearer\s+(.+)$/i.exec(auth);
+      if (!match || !timingSafeEqual(match[1], env.STATS_TOKEN)) {
+        return Response.json(
+          { error: "unauthorized" },
+          { status: 401, headers: { ...cors, "WWW-Authenticate": "Bearer" } },
+        );
+      }
+      if (!env.TELEMETRY) {
+        return Response.json({ error: "storage unavailable" }, { status: 503, headers: cors });
+      }
+      try {
+        const stats = await computeStats(env.TELEMETRY, new Date());
+        return Response.json(stats, { headers: { ...cors, "Cache-Control": "no-store" } });
+      } catch {
+        return Response.json({ error: "storage error" }, { status: 500, headers: cors });
+      }
+    }
+
     // POST /report
     if (url.pathname === "/report" && request.method === "POST") {
       const ip = request.headers.get("CF-Connecting-IP") || "unknown";
       if (!rateLimit(ip)) {
+        logEvent({ type: "report", outcome: "rate_limited" });
         return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
       }
 
       const contentType = request.headers.get("Content-Type") || "";
       if (!contentType.toLowerCase().startsWith("application/json")) {
+        logEvent({ type: "report", outcome: "unsupported_media_type" });
         return Response.json({ error: "unsupported media type" }, { status: 415, headers: cors });
       }
 
@@ -443,9 +714,11 @@ export default {
       try {
         raw = await request.text();
       } catch {
+        logEvent({ type: "report", outcome: "invalid_body" });
         return Response.json({ error: "invalid body" }, { status: 400, headers: cors });
       }
       if (raw.length > 100_000) {
+        logEvent({ type: "report", outcome: "payload_too_large" });
         return Response.json({ error: "payload too large" }, { status: 413, headers: cors });
       }
 
@@ -453,15 +726,27 @@ export default {
       try {
         parsed = JSON.parse(raw);
       } catch {
+        logEvent({ type: "report", outcome: "invalid_json" });
         return Response.json({ error: "invalid json" }, { status: 400, headers: cors });
+      }
+      const parsedVersion = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).version
+        : undefined;
+      if (isOutdatedVersion(parsedVersion)) {
+        logEvent({ type: "report", version: parsedVersion, outcome: "ignored_old_version" });
+        return new Response(null, { status: 204, headers: cors });
       }
       const payload = validatePayload(parsed);
       if (!payload) {
+        logEvent({ type: "report", outcome: "invalid_payload" });
         return Response.json({ error: "invalid payload" }, { status: 400, headers: cors });
       }
 
+      const platform = extractPlatform(payload.body);
+
       // Dedup: same signature within 1 hour -> skip (client already deduped, this is a safety net)
       if (isDuplicate(payload.signature)) {
+        logEvent({ type: payload.type, version: payload.version, platform, outcome: "deduped" });
         return Response.json({ status: "deduped" }, { headers: cors });
       }
 
@@ -469,6 +754,7 @@ export default {
         // Get GitHub installation token
         const token = await getInstallationToken(env);
         if (!token) {
+          logEvent({ type: payload.type, version: payload.version, platform, outcome: "auth_failed" });
           return Response.json({ error: "github auth failed" }, { status: 502, headers: cors });
         }
 
@@ -478,6 +764,7 @@ export default {
         const existing = await findExistingIssue(token, repo, payload.signature, payload.type);
         if (existing) {
           if (!globalRateLimit("comments")) {
+            logEvent({ type: payload.type, version: payload.version, platform, outcome: "rate_limited" });
             return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
           }
           const comment = [
@@ -486,23 +773,29 @@ export default {
           ].join("\n");
           const commented = await commentOnIssue(token, repo, existing.number, comment);
           if (!commented) {
+            logEvent({ type: payload.type, version: payload.version, platform, outcome: "comment_failed" });
             return Response.json({ error: "comment failed" }, { status: 502, headers: cors });
           }
+          logEvent({ type: payload.type, version: payload.version, platform, outcome: "commented" });
           return Response.json({ status: "commented", issue: existing.number }, { headers: cors });
         }
 
         // Create new issue
         if (!globalRateLimit("issues")) {
+          logEvent({ type: payload.type, version: payload.version, platform, outcome: "rate_limited" });
           return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
         }
         const issueUrl = await createIssue(token, repo, payload.title, payload.body, payload.labels);
         if (!issueUrl) {
+          logEvent({ type: payload.type, version: payload.version, platform, outcome: "issue_failed" });
           return Response.json({ error: "issue creation failed" }, { status: 502, headers: cors });
         }
 
+        logEvent({ type: payload.type, version: payload.version, platform, outcome: "created" });
         return Response.json({ status: "created", url: issueUrl }, { headers: cors });
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
+        logEvent({ type: payload.type, version: payload.version, platform, outcome: "error" });
         return Response.json({ error: "internal", detail: msg }, { status: 500, headers: cors });
       }
     }

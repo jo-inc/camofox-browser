@@ -53,7 +53,7 @@ beforeAll(async () => {
   serverProcess = launchServer({
     pluginDir: path.join(__dirname, '../..'),
     port,
-    env: { ...cfg.serverEnv, CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false' },
+    env: { ...cfg.serverEnv, CAMOFOX_CRASH_REPORT_ENABLED: 'false', CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false' },
     log: { info: () => {}, error: () => {} },
   });
   baseUrl = `http://localhost:${port}`;

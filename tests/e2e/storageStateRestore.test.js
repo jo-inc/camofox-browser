@@ -38,7 +38,7 @@ describe('a saved profile with an origin the browser will not navigate to', () =
     const server = launchServer({
       pluginDir: path.resolve(__dirname, '../..'),
       port,
-      env: { ...loadConfig().serverEnv, DEBUG_RESPONSES: 'false', CAMOFOX_PROFILE_DIR: profileDir },
+      env: { ...loadConfig().serverEnv, CAMOFOX_CRASH_REPORT_ENABLED: 'false', DEBUG_RESPONSES: 'false', CAMOFOX_PROFILE_DIR: profileDir },
       log: { info: () => {}, error: () => {} },
     });
     try {

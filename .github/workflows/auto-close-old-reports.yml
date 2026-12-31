@@ -34,25 +34,6 @@ jobs:
 
                 const labels = context.payload.issue.labels.map(l => l.name);
 
-                // Auto-close likely-sleep issues (CPU ratio near zero = OS suspend, not real stall)
-                if (labels.includes('likely-sleep')) {
-                  console.log('likely-sleep label detected, closing.');
-                  await github.rest.issues.createComment({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    issue_number: context.issue.number,
-                    body: 'Closing — classified as OS sleep/suspend (CPU/wall ratio near zero).',
-                  });
-                  await github.rest.issues.update({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    issue_number: context.issue.number,
-                    state: 'closed',
-                    state_reason: 'not_planned',
-                  });
-                  return;
-                }
-
                 // Auto-close stalls with no active tabs (no user work affected)
                 if (labels.includes('stuck')) {
                   const tabMatch = body.match(/\*\*active tabs:\*\*\s*(\d+)/);
@@ -76,17 +57,17 @@ jobs:
                 }
 
                 // Auto-close memory leaks with 0 sessions + 0 tabs (self-healing restart handles these)
-                // or where growth is below 400MB threshold (normal allocator fragmentation)
+                // or where growth is below 700MB threshold (normal allocator fragmentation)
                 if (labels.includes('memory-leak')) {
                   const growthMatch = body.match(/growth(?:Mb)?:\s*(\d+)/i) || body.match(/Native memory grew by\s*(\d+)MB/i);
                   const growthMb = growthMatch ? parseInt(growthMatch[1], 10) : null;
-                  if (growthMb !== null && growthMb < 400) {
-                    console.log(`Memory leak growth ${growthMb}MB is below 400MB threshold, closing.`);
+                  if (growthMb !== null && growthMb < 700) {
+                    console.log(`Memory leak growth ${growthMb}MB is below 700MB threshold, closing.`);
                     await github.rest.issues.createComment({
                       owner: context.repo.owner,
                       repo: context.repo.repo,
                       issue_number: context.issue.number,
-                      body: `Closing — native memory growth of ${growthMb}MB is below the 400MB alert threshold. Normal allocator fragmentation and CDP buffering accounts for growth up to 400MB over extended uptime. If you experience unbounded growth exceeding 400MB during active use, please re-open.`,
+                      body: `Closing — native memory growth of ${growthMb}MB is below the 700MB alert threshold. Normal allocator fragmentation and CDP buffering accounts for growth up to 700MB over extended uptime. If you experience unbounded growth exceeding 700MB during active use, please re-open.`,
                     });
                     await github.rest.issues.update({
                       owner: context.repo.owner,

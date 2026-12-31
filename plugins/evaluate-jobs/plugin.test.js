@@ -33,7 +33,7 @@ function startServer(extraEnv) {
   const proc = launchServer({
     pluginDir: path.join(__dirname, '../..'),
     port,
-    env: { ...cfg.serverEnv, CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false', ...extraEnv },
+    env: { ...cfg.serverEnv, CAMOFOX_CRASH_REPORT_ENABLED: 'false', CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false', ...extraEnv },
     log: { info: () => {}, error: () => {} },
   });
   return { proc, port, baseUrl: `http://localhost:${port}` };

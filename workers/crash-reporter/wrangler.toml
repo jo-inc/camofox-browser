@@ -5,3 +5,7 @@ account_id = "ec4ecdec16bd6fc65e76f4f585f5bd9d"
 
 [observability]
 enabled = true
+
+[[kv_namespaces]]
+binding = "TELEMETRY"
+id = "d540ebac4e4f4c449cf41a32874c85f0"

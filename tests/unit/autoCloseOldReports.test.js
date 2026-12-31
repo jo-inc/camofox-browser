@@ -25,10 +25,6 @@ function triageIssue({ body = '', labels = [] }) {
   }
 
   if (!dominated) {
-    if (labels.includes('likely-sleep')) {
-      return { action: 'close_likely_sleep', comments: ['Closing — classified as OS sleep/suspend'] };
-    }
-
     if (labels.includes('stuck')) {
       const tabMatch = body.match(/\*\*active tabs:\*\*\s*(\d+)/);
       if (tabMatch && parseInt(tabMatch[1], 10) === 0) {
@@ -39,11 +35,11 @@ function triageIssue({ body = '', labels = [] }) {
     if (labels.includes('memory-leak')) {
       const growthMatch = body.match(/growth(?:Mb)?:\s*(\d+)/i) || body.match(/Native memory grew by\s*(\d+)MB/i);
       const growthMb = growthMatch ? parseInt(growthMatch[1], 10) : null;
-      if (growthMb !== null && growthMb < 400) {
+      if (growthMb !== null && growthMb < 700) {
         return {
           action: 'close_below_threshold',
           growthMb,
-          comments: [`Closing — native memory growth of ${growthMb}MB is below the 400MB alert threshold.`],
+          comments: [`Closing — native memory growth of ${growthMb}MB is below the 700MB alert threshold.`],
         };
       }
 
@@ -95,7 +91,7 @@ Native memory grew by 204MB (baseline: 118MB, current: 322MB, high-water: 322MB)
     expect(result.comments[0]).toContain('minimum supported is v1.10.0');
   });
 
-  test('closes report if memory leak growth is below 400MB on modern version', () => {
+  test('closes report if memory leak growth is below 700MB on modern version', () => {
     const body = `
 ## Environment
 - **version:** 1.14.0
@@ -110,7 +106,28 @@ Native memory grew by 250MB (baseline: 118MB, current: 368MB, high-water: 368MB)
     const result = triageIssue({ body, labels: ['auto-report', 'memory-leak'] });
     expect(result.action).toBe('close_below_threshold');
     expect(result.growthMb).toBe(250);
-    expect(result.comments[0]).toContain('below the 400MB alert threshold');
+    expect(result.comments[0]).toContain('below the 700MB alert threshold');
+  });
+
+  test('closes 699MB growth and keeps 700MB growth open (threshold boundary)', () => {
+    const makeBody = (growth) => `
+## Environment
+- **version:** 1.20.0
+
+## Resources
+- **browser contexts:** 2
+- **active tabs:** 4
+
+## Error
+\`\`\`
+Native memory grew by ${growth}MB
+\`\`\`
+`;
+    const below = triageIssue({ body: makeBody(699), labels: ['auto-report', 'memory-leak'] });
+    expect(below.action).toBe('close_below_threshold');
+    expect(below.growthMb).toBe(699);
+    const atThreshold = triageIssue({ body: makeBody(700), labels: ['auto-report', 'memory-leak'] });
+    expect(atThreshold.action).toBe('keep_open');
   });
 
   test('closes report if sessions/contexts are 0 (idle self-healing handles it)', () => {
@@ -124,7 +141,7 @@ Native memory grew by 250MB (baseline: 118MB, current: 368MB, high-water: 368MB)
 
 ## Error
 \`\`\`
-Native memory grew by 600MB
+Native memory grew by 800MB
 \`\`\`
 `;
     const result = triageIssue({ body, labels: ['auto-report', 'memory-leak'] });
@@ -142,17 +159,17 @@ Native memory grew by 600MB
 
 ## Error
 \`\`\`
-Native memory grew by 650MB
+Native memory grew by 750MB
 \`\`\`
 `;
     const result = triageIssue({ body, labels: ['auto-report', 'memory-leak'] });
     expect(result.action).toBe('keep_open');
   });
 
-  test('closes likely-sleep issues', () => {
+  test('keeps likely-sleep issues open (label no longer produced)', () => {
     const body = `- **version:** 1.14.0`;
     const result = triageIssue({ body, labels: ['likely-sleep', 'auto-report'] });
-    expect(result.action).toBe('close_likely_sleep');
+    expect(result.action).toBe('keep_open');
   });
 
   test('closes stuck event loop when active tabs is 0', () => {
