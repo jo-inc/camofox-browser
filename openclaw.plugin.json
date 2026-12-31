@@ -43,7 +43,7 @@
       "maxOldSpaceSize": {
         "type": "number",
         "description": "Node.js V8 heap limit in MB",
-        "default": 128
+        "default": 256
       },
       "apiKey": {
         "type": "string",
@@ -96,7 +96,7 @@
     },
     "maxOldSpaceSize": {
       "label": "Node Heap Limit (MB)",
-      "placeholder": "128"
+      "placeholder": "256"
     },
     "apiKey": {
       "label": "Cookie Import API Key (CAMOFOX_API_KEY)",
