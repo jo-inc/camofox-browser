@@ -65,7 +65,8 @@ import { createHeartbeat } from './lib/heartbeat.js';
 import { mountDocs } from './lib/openapi.js';
 import { initSentry, captureException as sentryCaptureException, setupExpressErrorHandler as setupSentryErrorHandler, flush as sentryFlush } from './lib/sentry.js';
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
-import { isBundledCamoufoxInstalled } from './lib/camoufox-download.js';
+import { BUNDLED_CAMOUFOX_RELEASE, isBundledCamoufoxInstalled, resolveBundledCamoufoxExecutable } from './lib/camoufox-download.js';
+import { CAMOUFOX_INSTALL_REMEDIATION, CamoufoxInstallError, ensureBundledCamoufoxExecutable } from './lib/camoufox-install.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
 import { createVirtualDisplayRegistry, virtualDisplayServerEnv, virtualDisplayScreen } from './lib/plugin-capabilities.js';
@@ -928,6 +929,10 @@ let browserWarmRetryTimer = null;
 // keep /health returning 200. Unexpected reasons trigger 503 + warm retry.
 let _lastBrowserStopReason = null;
 const INTENTIONAL_STOP_REASONS = new Set(['idle_shutdown', 'admin_stop']);
+// Machine-readable launch state exposed by /health: 'installing' while the
+// child-process installer runs, 'install_error' after a fatal install failure.
+let launchState = null;
+let fatalInstallError = null;
 
 function scheduleBrowserIdleShutdown() {
   if (browserIdleTimer || sessions.size > 0 || !browser || BROWSER_IDLE_TIMEOUT_MS <= 0) return;
@@ -958,14 +963,26 @@ function clearBrowserIdleTimer() {
 // available hook. If the upstream message changes, this regex needs an
 // update; the dependency range in package.json controls exposure.
 function isFatalInstallError(err) {
-  return /Version information not found/i.test(err?.message || '');
+  return err?.fatalInstall === true ||
+    err?.code === 'CAMOUFOX_INSTALL_ERROR' ||
+    /Version information not found|Camoufox .* is not installed|Please run .?camoufox fetch/i.test(err?.message || '');
+}
+
+function setLaunchFailure(err) {
+  fatalInstallError = err;
+  launchState = 'install_error';
+}
+
+function clearLaunchFailure() {
+  fatalInstallError = null;
+  launchState = null;
 }
 
 function camoufoxInstallRemediation() {
   if (CONFIG.camoufoxExecutablePath) {
     return 'verify CAMOUFOX_EXECUTABLE points to a Camoufox bundle with properties.json, version.json, and fontconfig/';
   }
-  return 'run `npx camoufox fetch` then restart the server';
+  return 'run `npx camoufox fetch` (or `npm run fetch-bin`) then restart the server';
 }
 
 function scheduleBrowserWarmRetry(delayMs = 5000) {
@@ -978,9 +995,10 @@ function scheduleBrowserWarmRetry(delayMs = 5000) {
       log('info', 'background browser warm retry succeeded', { ms: Date.now() - start });
     } catch (err) {
       if (isFatalInstallError(err)) {
+        setLaunchFailure(err);
         log('error', 'browser unavailable: Camoufox binaries are not installed; aborting retry loop', {
           error: err.message,
-          remediation: camoufoxInstallRemediation(),
+          remediation: err.remediation || camoufoxInstallRemediation(),
         });
         return;
       }
@@ -1348,6 +1366,17 @@ async function launchBrowserInstance() {
   const maxAttempts = proxyPool?.launchRetries ?? 1;
   let lastError = null;
   const externalCamoufox = getExternalCamoufoxLaunch();
+  // Never let camoufox's launchOptions() run its in-process installer: resolve
+  // the already-installed pinned build and pass an explicit executable_path.
+  const managedCamoufox = externalCamoufox ? null : resolveBundledCamoufoxExecutable();
+  const camoufoxExecutablePath = externalCamoufox?.executablePath || managedCamoufox?.executablePath || null;
+  if (!camoufoxExecutablePath) {
+    const remediation = camoufoxInstallRemediation();
+    throw new CamoufoxInstallError(
+      `Camoufox ${BUNDLED_CAMOUFOX_RELEASE} is not installed and no external executable is configured; ${remediation}`,
+      { remediation },
+    );
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const launchProxy = proxyPool
@@ -1398,7 +1427,7 @@ async function launchBrowserInstance() {
       let options;
       try {
         options = await buildLaunchOptionsWithGeoipFallback({
-          executable_path: externalCamoufox?.executablePath,
+          executable_path: camoufoxExecutablePath,
           headless: useVirtualDisplay ? false : !useDesktopWindow,
           os: hostOS,
           humanize: true,
@@ -1461,6 +1490,7 @@ async function launchBrowserInstance() {
       // should be nudged to a usable size.
       browserLaunchedHeaded = useVirtualDisplay || useDesktopWindow;
       _lastBrowserStopReason = null; // clear — browser is healthy
+      clearLaunchFailure();
       _lastBrowserRestartAt = Date.now();
       attachBrowserCleanup(browser, localVirtualDisplay);
       pluginEvents.emit('browser:launched', { browser, display: vdDisplay });
@@ -1505,12 +1535,47 @@ async function ensureBrowser() {
     await closeBrowserFully('browser_disconnected');
   }
   if (browser) return browser;
+  if (fatalInstallError) throw fatalInstallError;
   if (browserLaunchPromise) return browserLaunchPromise;
   const launchTimeoutMs = proxyPool?.launchTimeoutMs ?? 60000;
-  browserLaunchPromise = Promise.race([
-    launchBrowserInstance(),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`)), launchTimeoutMs)),
-  ]).finally(() => { browserLaunchPromise = null; });
+  browserLaunchPromise = (async () => {
+    try {
+      if (!CONFIG.camoufoxExecutablePath && !resolveBundledCamoufoxExecutable()) {
+        launchState = 'installing';
+        const installStarted = Date.now();
+        log('info', 'Camoufox browser not installed; starting installer in child process', {
+          release: BUNDLED_CAMOUFOX_RELEASE,
+        });
+        const installPhase = reporter.enterPhase('browser_install');
+        try {
+          const installed = await ensureBundledCamoufoxExecutable({ log });
+          log('info', 'Camoufox browser install completed', {
+            executablePath: installed.executablePath,
+            ms: Date.now() - installStarted,
+          });
+        } catch (err) {
+          if (isFatalInstallError(err)) setLaunchFailure(err);
+          log('error', 'Camoufox browser install failed', {
+            error: err.message,
+            remediation: err.remediation || camoufoxInstallRemediation(),
+          });
+          throw err;
+        } finally {
+          reporter.leavePhase(installPhase);
+        }
+        if (launchState === 'installing') launchState = null;
+      }
+      return await Promise.race([
+        launchBrowserInstance(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`)), launchTimeoutMs)),
+      ]);
+    } catch (err) {
+      if (isFatalInstallError(err)) setLaunchFailure(err);
+      throw err;
+    } finally {
+      browserLaunchPromise = null;
+    }
+  })();
   return browserLaunchPromise;
 }
 
@@ -3363,8 +3428,10 @@ async function refreshTabRefs(tabState, options = {}) {
  *                   type: integer
  *                 consecutiveFailures:
  *                   type: integer
+ *                 launchState:
+ *                   type: string
  *       503:
- *         description: Unhealthy or recovering.
+ *         description: Unhealthy, recovering, or browser install failed.
  *         content:
  *           application/json:
  *             schema:
@@ -3374,6 +3441,12 @@ async function refreshTabRefs(tabState, options = {}) {
  *                   type: boolean
  *                 recovering:
  *                   type: boolean
+ *                 launchState:
+ *                   type: string
+ *                 error:
+ *                   type: string
+ *                 remediation:
+ *                   type: string
  */
 app.get('/health', (req, res) => {
   if (healthState.isRecovering) {
@@ -3384,6 +3457,22 @@ app.get('/health', (req, res) => {
   const rssMb = Math.round(mem.rss / 1048576);
   const heapUsedMb = Math.round(mem.heapUsed / 1048576);
   const nativeMemMb = rssMb - heapUsedMb;
+
+  if (!running && launchState === 'install_error') {
+    return res.status(503).json({
+      ok: false,
+      engine: 'camoufox',
+      browserConnected: false,
+      browserRunning: false,
+      launchState: 'install_error',
+      error: 'browser_install_failed',
+      remediation: CAMOUFOX_INSTALL_REMEDIATION,
+      activeTabs: 0,
+      activeSessions: sessions.size,
+      memory: { rssMb, heapUsedMb, nativeMemMb },
+      ...(FLY_MACHINE_ID ? { machineId: FLY_MACHINE_ID } : {}),
+    });
+  }
 
   // Browser not running: distinguish intentional idle stop from unexpected death
   if (!running && _lastBrowserStopReason && !INTENTIONAL_STOP_REASONS.has(_lastBrowserStopReason)) {
@@ -3397,6 +3486,7 @@ app.get('/health', (req, res) => {
       activeTabs: 0,
       activeSessions: sessions.size,
       memory: { rssMb, heapUsedMb, nativeMemMb },
+      ...(launchState ? { launchState } : {}),
       ...(FLY_MACHINE_ID ? { machineId: FLY_MACHINE_ID } : {}),
     });
   }
@@ -3411,6 +3501,7 @@ app.get('/health', (req, res) => {
     consecutiveFailures: Array.from(userNavHealth.values())
       .reduce((sum, h) => sum + h.consecutiveNavFailures, 0),
     memory: { rssMb, heapUsedMb, nativeMemMb, cgroup: cgroupMemory() },
+    ...(launchState ? { launchState } : {}),
     ...(FLY_MACHINE_ID ? { machineId: FLY_MACHINE_ID } : {}),
   });
 });
@@ -9220,9 +9311,10 @@ const server = app.listen(PORT, CONFIG.bindHost || undefined, async () => {
     scheduleBrowserIdleShutdown();
   } catch (err) {
     if (isFatalInstallError(err)) {
+      setLaunchFailure(err);
       log('error', 'browser pre-warm aborted: Camoufox binaries are not installed', {
         error: err.message,
-        remediation: camoufoxInstallRemediation(),
+        remediation: err.remediation || camoufoxInstallRemediation(),
       });
     } else {
       log('error', 'browser pre-warm failed (will retry in background)', { error: err.message });
