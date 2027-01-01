@@ -1,6 +1,6 @@
 {
   "name": "@askjo/camofox-browser",
-  "version": "1.20.0",
+  "version": "1.21.0",
   "description": "Headless browser automation server and OpenClaw plugin for AI agents - anti-detection, element refs, and session isolation",
   "type": "module",
   "main": "server.js",
@@ -47,6 +47,9 @@
     "mcp/lib/cookies.mjs",
     "mcp/lib/plugin-tools.mjs",
     "mcp/lib/tool-contracts.mjs",
+    "plugins/evaluate-jobs/index.js",
+    "plugins/evaluate-jobs/jobs.js",
+    "plugins/evaluate-jobs/plugin.json",
     "plugins/network-capture/capture.js",
     "plugins/network-capture/index.js",
     "plugins/network-capture/params.js",
@@ -255,7 +258,13 @@
     "zod": "4.6.7",
     "cross-spawn": "7.1.2",
     "glob": "14.0.9",
-    "minimatch": "11.0.27",
+    "minimatch": "11.0.33",
+    "swagger-jsdoc": {
+      "glob": "15.0.21"
+    },
+    "@apidevtools/json-schema-ref-parser": {
+      "js-yaml": "4.3.3"
+    },
     "@hono/node-server": "2.1.6"
   },
   "bin": {

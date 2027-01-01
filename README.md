@@ -438,7 +438,7 @@ To count how many camofox-browser instances are deployed (and which versions/pla
 - On first run, a random UUID is generated and stored at `~/.camofox/instance-id` (Docker: `/home/camofox/.camofox/instance-id`).
 - At most once per 24 hours (on server start and every 24h while running), the client sends `POST https://camofox-telemetry.askjo.workers.dev/heartbeat` with:
   ```json
-  { "instanceId": "<random UUID>", "version": "1.20.0", "platform": "linux", "nodeVersion": "v24.22.1" }
+  { "instanceId": "<random UUID>", "version": "1.21.0", "platform": "linux", "nodeVersion": "v24.22.1" }
   ```
 - No IP addresses, hostnames, user IDs, page content, cookies, or other user data are included. The last-sent timestamp is stored at `~/.camofox/heartbeat-last-sent` so restarts within 24h do not resend.
 - The worker stores `inst:<instanceId>` (JSON `{ firstSeen, lastSeen, version, platform }`, no TTL) and `day:<YYYY-MM-DD>:<instanceId>` (35-day TTL) in the `TELEMETRY` Workers KV namespace.
@@ -456,7 +456,7 @@ curl -H "Authorization: Bearer $STATS_TOKEN" \
 #   "active24h": 10,
 #   "active7d": 25,
 #   "active30d": 40,
-#   "byVersion": { "1.20.0": 100, "1.19.0": 23 },
+#   "byVersion": { "1.21.0": 100, "1.20.0": 23 },
 #   "byPlatform": { "linux": 80, "darwin": 30, "win32": 13 }
 # }
 ```
