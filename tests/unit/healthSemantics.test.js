@@ -5,18 +5,28 @@
  * - 200 when browser running
  * - 200 when browser intentionally idle-stopped (idle_shutdown, admin_stop)
  * - 503 when browser unexpectedly missing (browser_disconnected, memory_pressure, etc.)
+ * - 503 with launchState "install_error" when a fatal browser install failed
  */
 
 const INTENTIONAL_STOP_REASONS = new Set(['idle_shutdown', 'admin_stop']);
 
-function computeHealthResponse({ browserConnected, lastStopReason, isRecovering }) {
+function computeHealthResponse({ browserConnected, lastStopReason, isRecovering, launchState }) {
   if (isRecovering) {
     return { status: 503, body: { ok: false, recovering: true } };
   }
-  if (!browserConnected && lastStopReason && !INTENTIONAL_STOP_REASONS.has(lastStopReason)) {
-    return { status: 503, body: { ok: false, browserRunning: false, reason: lastStopReason } };
+  if (!browserConnected && launchState === 'install_error') {
+    return { status: 503, body: { ok: false, browserRunning: false, launchState } };
   }
-  return { status: 200, body: { ok: true, browserRunning: browserConnected } };
+  if (!browserConnected && lastStopReason && !INTENTIONAL_STOP_REASONS.has(lastStopReason)) {
+    return {
+      status: 503,
+      body: { ok: false, browserRunning: false, reason: lastStopReason, ...(launchState ? { launchState } : {}) },
+    };
+  }
+  return {
+    status: 200,
+    body: { ok: true, browserRunning: browserConnected, ...(launchState ? { launchState } : {}) },
+  };
 }
 
 describe('health endpoint semantics', () => {
@@ -66,5 +76,29 @@ describe('health endpoint semantics', () => {
   test('returns 503 for browser_restart reasons', () => {
     const r = computeHealthResponse({ browserConnected: false, lastStopReason: 'browser_restart:nav_failures', isRecovering: false });
     expect(r.status).toBe(503);
+  });
+
+  test('returns 503 with launchState install_error when browser install failed', () => {
+    const r = computeHealthResponse({
+      browserConnected: false,
+      lastStopReason: null,
+      isRecovering: false,
+      launchState: 'install_error',
+    });
+    expect(r.status).toBe(503);
+    expect(r.body.ok).toBe(false);
+    expect(r.body.launchState).toBe('install_error');
+  });
+
+  test('keeps returning 200 while the browser installer is running', () => {
+    const r = computeHealthResponse({
+      browserConnected: false,
+      lastStopReason: null,
+      isRecovering: false,
+      launchState: 'installing',
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.ok).toBe(true);
+    expect(r.body.launchState).toBe('installing');
   });
 });

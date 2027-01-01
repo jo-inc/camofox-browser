@@ -11,7 +11,7 @@ import {
   BUNDLED_CAMOUFOX_RELEASE,
   downloadBundledCamoufox,
   downloadFingerprintModel,
-  isBundledCamoufoxInstalled,
+  resolveBundledCamoufoxExecutable,
 } from './lib/camoufox-download.js';
 
 const EXTERNAL_EXECUTABLE_ENV_VARS = [
@@ -67,7 +67,7 @@ export async function main() {
     return;
   }
 
-  if (isBundledCamoufoxInstalled()) {
+  if (resolveBundledCamoufoxExecutable()) {
     process.stdout.write('[camofox-browser] postinstall: Camoufox binary already cached.\n');
     try {
       await downloadFingerprintModel();
@@ -83,7 +83,7 @@ export async function main() {
   } catch (error) {
     fail(`failed to download Camoufox: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (!isBundledCamoufoxInstalled()) {
+  if (!resolveBundledCamoufoxExecutable()) {
     warn('Camoufox cache not populated after fetch.');
     warn(`  Expected Camoufox ${BUNDLED_CAMOUFOX_RELEASE} under: ${INSTALL_DIR}`);
     warn('  Manual fix: npm run fetch-bin');

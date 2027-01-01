@@ -383,6 +383,9 @@
                     },
                     "consecutiveFailures": {
                       "type": "integer"
+                    },
+                    "launchState": {
+                      "type": "string"
                     }
                   }
                 }
@@ -390,7 +393,7 @@
             }
           },
           "503": {
-            "description": "Unhealthy or recovering.",
+            "description": "Unhealthy, recovering, or browser install failed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -401,6 +404,15 @@
                     },
                     "recovering": {
                       "type": "boolean"
+                    },
+                    "launchState": {
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "remediation": {
+                      "type": "string"
                     }
                   }
                 }
