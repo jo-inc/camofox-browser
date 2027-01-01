@@ -236,6 +236,51 @@ describe('extractDeterministic', () => {
   });
 });
 
+describe('numeric coercion', () => {
+  const extractAs = (type, name) => extractDeterministic({
+    schema: { type: 'object', properties: { value: { type, 'x-ref': 'e1' } } },
+    refs: makeRefs([['e1', { role: 'link', name, nth: 0 }]]),
+  }).value;
+
+  test.each([
+    ['Subscribe for $9.99', 9.99],
+    ['4.6 out of 5 stars', 4.6],
+    ['Price: $1,299.50', 1299.5],
+    ['No. 7', 7],
+    ['COVID-19 dashboard', 19],
+    ['-EUR 5', -5],
+  ])('number: reads the first number in %j', (name, expected) => {
+    expect(extractAs('number', name)).toBe(expected);
+  });
+
+  test.each([
+    ['Page 2 of 10', 2],
+    ['$1,299.50', 1299],
+    ['4.5', 4],
+    ['Inbox - 5 unread', 5],
+    ['Comments (37), 5 new', 37],
+  ])('integer: reads the first number in %j', (name, expected) => {
+    expect(extractAs('integer', name)).toBe(expected);
+  });
+
+  test.each([
+    ['number', '-$5.25', -5.25],
+    ['number', '$-5.25', -5.25],
+    ['number', '1 299 kr', 1299],
+    ['number', '1,23,456', 123456],
+    ['number', '.5', 0.5],
+    ['number', '2e3', 2000],
+    ['number', '10-20', 10],
+    ['integer', "CHF 1'299", 1299],
+    ['integer', '1.299', 1299],
+    ['integer', '-3', -3],
+    ['number', 'Sold out', null],
+    ['integer', 'Sold out', null],
+  ])('%s: still reads %j', (type, name, expected) => {
+    expect(extractAs(type, name)).toBe(expected);
+  });
+});
+
 // ===========================================================================
 // Endpoint handler simulation tests
 // These exercise the same logic as POST /tabs/:tabId/extract without a server.
