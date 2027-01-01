@@ -147,6 +147,9 @@ describe('launch compatibility source contract', () => {
     expect(ensureBrowser).toContain('setLaunchFailure(err)');
     expect(healthRoute).toContain("launchState === 'install_error'");
     expect(healthRoute).toContain('launchState: \'install_error\'');
-    expect(healthRoute).toContain('remediation:');
+    expect(healthRoute).toContain('error: \'browser_install_failed\'');
+    expect(healthRoute).toContain('remediation: CAMOUFOX_INSTALL_REMEDIATION');
+    expect(healthRoute).not.toContain('fatalInstallError?.message');
+    expect(healthRoute).not.toContain('fatalInstallError?.remediation');
   });
 });

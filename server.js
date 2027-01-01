@@ -66,7 +66,7 @@ import { mountDocs } from './lib/openapi.js';
 import { initSentry, captureException as sentryCaptureException, setupExpressErrorHandler as setupSentryErrorHandler, flush as sentryFlush } from './lib/sentry.js';
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 import { BUNDLED_CAMOUFOX_RELEASE, resolveBundledCamoufoxExecutable } from './lib/camoufox-download.js';
-import { CamoufoxInstallError, ensureBundledCamoufoxExecutable } from './lib/camoufox-install.js';
+import { CAMOUFOX_INSTALL_REMEDIATION, CamoufoxInstallError, ensureBundledCamoufoxExecutable } from './lib/camoufox-install.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
 import { createVirtualDisplayRegistry, virtualDisplayServerEnv, virtualDisplayScreen } from './lib/plugin-capabilities.js';
@@ -3432,8 +3432,8 @@ app.get('/health', (req, res) => {
       browserConnected: false,
       browserRunning: false,
       launchState: 'install_error',
-      error: fatalInstallError?.message || `Camoufox ${BUNDLED_CAMOUFOX_RELEASE} is not installed`,
-      remediation: fatalInstallError?.remediation || camoufoxInstallRemediation(),
+      error: 'browser_install_failed',
+      remediation: CAMOUFOX_INSTALL_REMEDIATION,
       activeTabs: 0,
       activeSessions: sessions.size,
       memory: { rssMb, heapUsedMb, nativeMemMb },
