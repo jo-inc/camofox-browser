@@ -46,7 +46,7 @@ import {
   initMetrics, getRegister, isMetricsEnabled, createMetric,
   startMemoryReporter, stopMemoryReporter,
 } from './lib/metrics.js';
-import { actionFromReq, classifyError } from './lib/request-utils.js';
+import { actionFromReq, classifyError, createRequestTrackingMiddleware } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { coalesceInflight } from './lib/inflight.js';
 import { INTERACTIVE_ROLES } from './lib/interactive-roles.js';
@@ -65,6 +65,7 @@ import { createHeartbeat } from './lib/heartbeat.js';
 import { mountDocs } from './lib/openapi.js';
 import { initSentry, captureException as sentryCaptureException, setupExpressErrorHandler as setupSentryErrorHandler, flush as sentryFlush } from './lib/sentry.js';
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
+import { isBundledCamoufoxInstalled } from './lib/camoufox-download.js';
 import { resolveHostOs } from './lib/fingerprint-os.js';
 import { installViewportTransportShim } from './lib/viewport-transport-shim.js';
 import { createVirtualDisplayRegistry, virtualDisplayServerEnv, virtualDisplayScreen } from './lib/plugin-capabilities.js';
@@ -106,7 +107,9 @@ function _browserPid() {
   try { return browser?.process?.()?.pid ?? null; } catch { return null; }
 }
 function _resourceOpts() {
-  return { sessionCount: sessions.size, tabCount: _countTabs(), browserPid: _browserPid() };
+  let browserAlive = false;
+  try { browserAlive = Boolean(browser && (browser.isConnected?.() ?? true)); } catch { browserAlive = false; }
+  return { sessionCount: sessions.size, tabCount: _countTabs(), browserPid: _browserPid(), browserAlive };
 }
 reporter.startWatchdog(30_000, () => {
   const summary = [];
@@ -142,6 +145,7 @@ const {
 
 
 const app = express();
+const trackRequests = createRequestTrackingMiddleware(reporter);
 const globalJsonParser = express.json({ limit: '100kb' });
 app.use((req, res, next) => {
   if (req.method === 'POST' && /^\/tabs\/[^/]+\/(evaluate|evaluate-async)$/.test(req.path)) {
@@ -162,7 +166,6 @@ app.use((req, res, next) => {
   }
 
   const action = actionFromReq(req);
-  reporter.trackRoute(`${req.method} ${req.route?.path || '[unmatched]'}`);
   const done = requestDuration.startTimer({ action });
 
   const origEnd = res.end.bind(res);
@@ -179,7 +182,7 @@ app.use((req, res, next) => {
     return origEnd(...args);
   };
 
-  next();
+  trackRequests(req, res, next);
 });
 
 // --- Horizontal scaling (Fly.io multi-machine) ---
@@ -1212,7 +1215,13 @@ async function _closeBrowserFullyImpl(reason) {
   // Clean up stale Firefox temp profiles (enable_cache: true accumulates data)
   try {
     const ownedPaths = completedBrowserProfilePaths(ownedBrowserProcesses, closed);
-    const cleaned = cleanupStaleFirefoxProfiles({ ownedPaths });
+    const cleanupPhase = reporter.enterPhase('profile_cleanup', { sync: true });
+    let cleaned;
+    try {
+      cleaned = cleanupStaleFirefoxProfiles({ ownedPaths });
+    } finally {
+      reporter.leavePhase(cleanupPhase);
+    }
     if (cleaned.removed > 0) {
       log('info', 'cleaned stale firefox profiles after browser close', cleaned);
     }
@@ -1380,29 +1389,40 @@ async function launchBrowserInstance() {
           excludeAddons: ['UBO'],
         });
       }
-      const options = await buildLaunchOptionsWithGeoipFallback({
-        executable_path: externalCamoufox?.executablePath,
-        headless: useVirtualDisplay ? false : !useDesktopWindow,
-        os: hostOS,
-        humanize: true,
-        enable_cache: true,
-        proxy: launchProxy,
-        geoip: !!launchProxy,
-        locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
-        virtual_display: vdDisplay,
-        main_world_eval: true,
-        screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
-        exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
-        // Popups become managed tabs (see the page 'popup' handler), so a
-        // scripted target=_blank click must open one. Camoufox builds up to
-        // 152 shipped this pref off; 158 restores Firefox's default (on),
-        // which silently drops those popups.
-        firefox_user_prefs: { 'dom.disable_open_during_load': false },
-      }, {
-        attempt,
-        proxyServer: launchProxy?.server || null,
-        proxySession: launchProxy?.sessionId || null,
-      });
+      let needsInstall = false;
+      if (!externalCamoufox?.executablePath) {
+        try { needsInstall = !isBundledCamoufoxInstalled(); } catch { needsInstall = false; }
+      }
+      const optionsPhaseName = needsInstall ? 'install_download_unzip_chmod' : 'launch_options';
+      const optionsPhase = reporter.enterPhase(optionsPhaseName, { sync: needsInstall });
+      let options;
+      try {
+        options = await buildLaunchOptionsWithGeoipFallback({
+          executable_path: externalCamoufox?.executablePath,
+          headless: useVirtualDisplay ? false : !useDesktopWindow,
+          os: hostOS,
+          humanize: true,
+          enable_cache: true,
+          proxy: launchProxy,
+          geoip: !!launchProxy,
+          locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
+          virtual_display: vdDisplay,
+          main_world_eval: true,
+          screen: localVirtualDisplay ? virtualDisplayScreen(localVirtualDisplay) : undefined,
+          exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
+          // Popups become managed tabs (see the page 'popup' handler), so a
+          // scripted target=_blank click must open one. Camoufox builds up to
+          // 152 shipped this pref off; 158 restores Firefox's default (on),
+          // which silently drops those popups.
+          firefox_user_prefs: { 'dom.disable_open_during_load': false },
+        }, {
+          attempt,
+          proxyServer: launchProxy?.server || null,
+          proxySession: launchProxy?.sessionId || null,
+        });
+      } finally {
+        reporter.leavePhase(optionsPhase);
+      }
       options.proxy = normalizePlaywrightProxy(options.proxy);
       // Playwright's launcher defaults handleSIGTERM/SIGINT/SIGHUP to true,
       // registering its own process signal handlers that send Browser.close
@@ -1415,7 +1435,12 @@ async function launchBrowserInstance() {
       options.handleSIGHUP = false;
       await pluginEvents.emitAsync('browser:launching', { options });
 
-      candidateBrowser = await firefox.launch(options);
+      const launchPhase = reporter.enterPhase('browser_launch');
+      try {
+        candidateBrowser = await firefox.launch(options);
+      } finally {
+        reporter.leavePhase(launchPhase);
+      }
 
       // Browser startup must remain site-agnostic. Google-specific blocking is
       // handled by the Google navigation/snapshot rotation paths below; gating
@@ -1674,7 +1699,13 @@ async function getSession(userId, { trace = false } = {}) {
         log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
       }
       await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-      const context = await newContextRestoringStorage(b, contextOptions, { userId: key, log });
+      const restorePhase = reporter.enterPhase('persistence_restore');
+      let context;
+      try {
+        context = await newContextRestoringStorage(b, contextOptions, { userId: key, log });
+      } finally {
+        reporter.leavePhase(restorePhase);
+      }
 
       let tracePath = null;
       if (trace) {
@@ -4383,6 +4414,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *               $ref: '#/components/schemas/Error'
  */
 app.get('/tabs/:tabId/snapshot', async (req, res) => {
+  const snapshotPhase = reporter.enterPhase('snapshot');
   try {
     const userId = req.query.userId;
     if (!userId) return res.status(400).json({ error: 'userId required' });
@@ -4498,6 +4530,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
   } catch (err) {
     log('error', 'snapshot failed', { reqId: req.reqId, tabId: req.params.tabId, error: err.message });
     handleRouteError(err, req, res);
+  } finally {
+    reporter.leavePhase(snapshotPhase);
   }
 });
 
@@ -6711,14 +6745,20 @@ app.post('/tabs/:tabId/fetch-current-resource', async (req, res) => {
     log('debug', 'fetch current resource', { reqId: req.reqId, source, bytes: body.length });
     const pathname = new URL(url).pathname;
     const filename = pathname.split('/').pop() || 'document.pdf';
-    const download = await captureFetchedResource(tabState, {
-      url,
-      mimeType,
-      filename,
-      body,
-      userId,
-      tabId: req.params.tabId,
-    });
+    const downloadPhase = reporter.enterPhase('downloads');
+    let download;
+    try {
+      download = await captureFetchedResource(tabState, {
+        url,
+        mimeType,
+        filename,
+        body,
+        userId,
+        tabId: req.params.tabId,
+      });
+    } finally {
+      reporter.leavePhase(downloadPhase);
+    }
     tabState.toolCalls++;
     session.lastAccess = Date.now();
     res.json({ tabId: req.params.tabId, download });
@@ -6788,11 +6828,17 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
     const { tabState } = found;
     tabState.toolCalls++;
 
-    const downloads = await getDownloadsList(tabState, {
-      includeData,
-      maxBytes,
-      downloadUrl: (downloadId) => `/tabs/${encodeURIComponent(req.params.tabId)}/downloads/${encodeURIComponent(downloadId)}/content?userId=${encodeURIComponent(userId)}`,
-    });
+    const downloadsPhase = reporter.enterPhase('downloads');
+    let downloads;
+    try {
+      downloads = await getDownloadsList(tabState, {
+        includeData,
+        maxBytes,
+        downloadUrl: (downloadId) => `/tabs/${encodeURIComponent(req.params.tabId)}/downloads/${encodeURIComponent(downloadId)}/content?userId=${encodeURIComponent(userId)}`,
+      });
+    } finally {
+      reporter.leavePhase(downloadsPhase);
+    }
 
     if (consume) {
       await clearTabDownloads(tabState);
@@ -6895,6 +6941,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
  *         description: Download is unknown, expired, failed, or unavailable.
  */
 async function downloadContentHandler(req, res) {
+  const downloadPhase = reporter.enterPhase('downloads');
   try {
     const userId = req.query.userId;
     const session = sessions.get(normalizeUserId(userId));
@@ -6911,6 +6958,8 @@ async function downloadContentHandler(req, res) {
       return;
     }
     return res.status(404).json({ error: 'Download not found' });
+  } finally {
+    reporter.leavePhase(downloadPhase);
   }
 }
 
@@ -9059,6 +9108,8 @@ const pluginCtx = {
   config: CONFIG,
   log,
   events: pluginEvents,
+  enterPhase: reporter.enterPhase,
+  leavePhase: reporter.leavePhase,
   auth: authMiddleware,
   ensureBrowser,
   getSession,

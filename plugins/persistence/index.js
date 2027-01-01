@@ -76,6 +76,8 @@ export async function register(app, ctx, pluginConfig = {}) {
   const logger = {
     warn: (msg, fields = {}) => log('warn', msg, fields),
   };
+  const enterPhase = typeof ctx.enterPhase === 'function' ? ctx.enterPhase : () => null;
+  const leavePhase = typeof ctx.leavePhase === 'function' ? ctx.leavePhase : () => {};
 
   log('info', 'persistence plugin enabled', { profileDir, indexedDB });
 
@@ -94,15 +96,21 @@ export async function register(app, ctx, pluginConfig = {}) {
     const previous = checkpointPromises.get(userId) || Promise.resolve();
     const current = previous.catch(() => {}).then(async () => {
       if (resettingUsers.has(userId)) return;
-      const result = await persistStorageState({
-        profileDir,
-        userId,
-        context,
-        storageState,
-        logger,
-        indexedDB,
-        timeoutMs: checkpointTimeoutMs,
-      });
+      const phase = enterPhase('persistence');
+      let result;
+      try {
+        result = await persistStorageState({
+          profileDir,
+          userId,
+          context,
+          storageState,
+          logger,
+          indexedDB,
+          timeoutMs: checkpointTimeoutMs,
+        });
+      } finally {
+        leavePhase(phase);
+      }
       if (result.persisted) {
         log('info', 'storage state persisted', { userId, reason, path: result.storageStatePath });
       }
@@ -121,7 +129,13 @@ export async function register(app, ctx, pluginConfig = {}) {
   // Before session context is created: inject storageState if we have one saved
   events.on('session:creating', async ({ userId, contextOptions }) => {
     if (resettingUsers.has(userId)) return;
-    const storageStatePath = await loadPersistedStorageState(profileDir, userId, logger);
+    const phase = enterPhase('persistence');
+    let storageStatePath;
+    try {
+      storageStatePath = await loadPersistedStorageState(profileDir, userId, logger);
+    } finally {
+      leavePhase(phase);
+    }
     if (storageStatePath) {
       contextOptions.storageState = storageStatePath;
       log('info', 'restoring persisted storage state', { userId, storageStatePath });
@@ -134,7 +148,13 @@ export async function register(app, ctx, pluginConfig = {}) {
     activeSessions.set(userId, context);
 
     // If no persisted state was restored, try bootstrap cookies
-    const existingState = await loadPersistedStorageState(profileDir, userId, logger);
+    const phase = enterPhase('persistence');
+    let existingState;
+    try {
+      existingState = await loadPersistedStorageState(profileDir, userId, logger);
+    } finally {
+      leavePhase(phase);
+    }
     if (!existingState) {
       const result = await importBootstrapCookies({
         cookiesDir: config.cookiesDir,
