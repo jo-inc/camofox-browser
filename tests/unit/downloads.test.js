@@ -194,6 +194,39 @@ describe('lib/downloads', () => {
   });
 
   describe('download failure cleanup', () => {
+    test('rejects a download larger than the artifact limit without reading it', async () => {
+      let handler;
+      let stagingPath;
+      const tabState = {
+        downloads: [],
+        downloadEventSequence: 0,
+        visitedUrls: new Set(),
+        page: { on: (_event, callback) => { handler = callback; } },
+      };
+      const download = {
+        suggestedFilename: () => 'huge.bin',
+        url: () => 'https://example.com/huge.bin',
+        saveAs: async (filePath) => {
+          stagingPath = filePath;
+          await fs.writeFile(filePath, '');
+          await fs.truncate(filePath, MAX_DOWNLOAD_ARTIFACT_BYTES + 1);
+        },
+        failure: async () => null,
+      };
+
+      attachDownloadListener(tabState, 'tab-1', () => {});
+      await handler(download);
+
+      expect(tabState.downloads[0]).toMatchObject({
+        state: 'failed',
+        filePath: null,
+      });
+      expect(tabState.downloads[0].failure).toContain('artifact limit');
+      await expect(fs.stat(stagingPath)).rejects.toThrow();
+      const downloadId = path.basename(stagingPath, '.staging');
+      await expect(fs.stat(path.join(DOWNLOAD_ROOT, `${downloadId}.bin`))).rejects.toThrow();
+    });
+
     test('removes persisted artifact when download reports failure', async () => {
       let handler;
       let stagingPath;
