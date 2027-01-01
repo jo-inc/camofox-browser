@@ -118,8 +118,10 @@ function globalRateLimit(kind: "issues" | "comments"): boolean {
   return true;
 }
 
-// --- Dedup (in-memory, 1-hour window) ---
+// --- Dedup (in-memory) ---
 const recentSignatures = new Map<string, number>();
+const STUCK_BURST_DEDUP_MS = 60_000;
+const recentStuckBursts = new Map<string, number>();
 
 function isDuplicate(signature: string): boolean {
   const now = Date.now();
@@ -129,6 +131,17 @@ function isDuplicate(signature: string): boolean {
   }
   if (recentSignatures.has(signature)) return true;
   recentSignatures.set(signature, now);
+  return false;
+}
+
+function isStuckBurstDuplicate(p: CrashReport): boolean {
+  const now = Date.now();
+  for (const [key, ts] of recentStuckBursts) {
+    if (ts < now - STUCK_BURST_DEDUP_MS) recentStuckBursts.delete(key);
+  }
+  const key = `${p.signature}|${p.version}|${extractPlatform(p.body)}`;
+  if (recentStuckBursts.has(key)) return true;
+  recentStuckBursts.set(key, now);
   return false;
 }
 
@@ -276,6 +289,8 @@ function fnv1a(str: string): string {
   return hash.toString(16).padStart(8, "0");
 }
 
+const CANONICAL_STALL_SIGNATURE = fnv1a("stuck:event-loop|EventLoopStall|event-loop");
+
 function extractFencedSection(body: string, heading: string): string | null {
   const marker = `\n${heading}\n\`\`\`\n`;
   const start = body.indexOf(marker);
@@ -324,6 +339,7 @@ function verifySignature(p: CrashReport): boolean {
 
   if (p.type.startsWith("leak:") || p.type.startsWith("stuck:") || p.type === "stuck") {
     if (p.type === "stuck:event-loop") {
+      candidates.push(CANONICAL_STALL_SIGNATURE);
       const routeMatch = p.body.match(/- \*\*last route:\*\* ([^\n]+)/);
       const route = routeMatch ? routeMatch[1] : "idle";
       candidates.push(fnv1a(`${p.type}|EventLoopStall|${route.slice(0, 80)}`));
@@ -349,6 +365,17 @@ function verifySignature(p: CrashReport): boolean {
     for (const name of names) candidates.push(fnv1a(`${p.type}|${name}|${message}`));
   }
   return candidates.includes(p.signature);
+}
+
+function normalizeStallReport(p: CrashReport): CrashReport {
+  if (p.type !== "stuck:event-loop" || p.signature === CANONICAL_STALL_SIGNATURE) return p;
+  const prefix = `[${p.signature}] ${p.type}: `;
+  if (!p.title.startsWith(prefix)) return p;
+  return {
+    ...p,
+    signature: CANONICAL_STALL_SIGNATURE,
+    title: `[${CANONICAL_STALL_SIGNATURE}] ${p.type}: ${p.title.slice(prefix.length)}`,
+  };
 }
 
 function validatePayload(data: unknown): CrashReport | null {
@@ -393,12 +420,42 @@ function validatePayload(data: unknown): CrashReport | null {
     version,
   };
   if (!verifySignature(report)) return null;
-  return report;
+  return normalizeStallReport(report);
 }
 
 function extractPlatform(body: string): string {
   const match = /^- \*\*platform:\*\* ([a-z0-9]+)$/m.exec(body);
   return match ? match[1] : "unknown";
+}
+
+function bodyField(body: string, label: string): string | null {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`^- \\*\\*${escaped}:\\*\\* ([^\\n]+)$`, "m").exec(body);
+  return match ? match[1].trim().slice(0, 120) : null;
+}
+
+function buildPlusOneComment(p: CrashReport): string {
+  const platform = extractPlatform(p.body);
+  const node = bodyField(p.body, "node") ?? "unknown";
+  const lines = [
+    `**+1** -- ${new Date().toISOString()}`,
+    `Version: ${p.version}`,
+  ];
+  if (p.type === "stuck" || p.type.startsWith("stuck")) {
+    const duration = bodyField(p.body, "stall duration") ?? "unknown";
+    const classification = bodyField(p.body, "classification") ?? "unknown";
+    const cpuRatio = bodyField(p.body, "CPU/wall ratio") ?? "unknown";
+    const tabs = bodyField(p.body, "active tabs") ?? "unknown";
+    const contexts = bodyField(p.body, "browser contexts") ?? "unknown";
+    const external = bodyField(p.body, "node external") ?? "unknown";
+    const arrayBuffers = bodyField(p.body, "node arrayBuffers") ?? "unknown";
+    lines.push(
+      `Stall: duration ${duration} | classification ${classification} | CPU ratio ${cpuRatio} | tabs ${tabs} | contexts ${contexts} | external ${external} | arrayBuffers ${arrayBuffers} | platform ${platform} | node ${node}`,
+    );
+  } else {
+    lines.push(`Platform: ${platform} | Node: ${node}`);
+  }
+  return lines.join("\n");
 }
 
 // --- Heartbeat validation + storage ---
@@ -744,8 +801,13 @@ export default {
 
       const platform = extractPlatform(payload.body);
 
-      // Dedup: same signature within 1 hour -> skip (client already deduped, this is a safety net)
-      if (isDuplicate(payload.signature)) {
+      // Dedup: non-stall reports keep the 1-hour signature window; stalls use a
+      // short burst guard keyed by signature+version+platform so a global stall
+      // signature does not drop nearly every report.
+      const duplicate = payload.type.startsWith("stuck")
+        ? isStuckBurstDuplicate(payload)
+        : isDuplicate(payload.signature);
+      if (duplicate) {
         logEvent({ type: payload.type, version: payload.version, platform, outcome: "deduped" });
         return Response.json({ status: "deduped" }, { headers: cors });
       }
@@ -767,10 +829,7 @@ export default {
             logEvent({ type: payload.type, version: payload.version, platform, outcome: "rate_limited" });
             return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
           }
-          const comment = [
-            `**+1** -- ${new Date().toISOString()}`,
-            `Version: ${payload.version}`,
-          ].join("\n");
+          const comment = buildPlusOneComment(payload);
           const commented = await commentOnIssue(token, repo, existing.number, comment);
           if (!commented) {
             logEvent({ type: payload.type, version: payload.version, platform, outcome: "comment_failed" });

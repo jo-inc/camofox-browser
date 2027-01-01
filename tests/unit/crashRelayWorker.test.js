@@ -90,6 +90,8 @@ function fnv1a(str) {
   return hash.toString(16).padStart(8, '0');
 }
 
+const CANONICAL_STALL_SIGNATURE = fnv1a('stuck:event-loop|EventLoopStall|event-loop');
+
 function extractFencedSection(body, heading) {
   const marker = `\n${heading}\n\`\`\`\n`;
   const start = body.indexOf(marker);
@@ -132,6 +134,7 @@ function verifySignature(p) {
 
   if (p.type.startsWith('leak:') || p.type.startsWith('stuck:') || p.type === 'stuck') {
     if (p.type === 'stuck:event-loop') {
+      candidates.push(CANONICAL_STALL_SIGNATURE);
       const routeMatch = p.body.match(/- \*\*last route:\*\* ([^\n]+)/);
       const route = routeMatch ? routeMatch[1] : 'idle';
       candidates.push(fnv1a(`${p.type}|EventLoopStall|${route.slice(0, 80)}`));
@@ -157,6 +160,17 @@ function verifySignature(p) {
     for (const name of names) candidates.push(fnv1a(`${p.type}|${name}|${message}`));
   }
   return candidates.includes(p.signature);
+}
+
+function normalizeStallReport(p) {
+  if (p.type !== 'stuck:event-loop' || p.signature === CANONICAL_STALL_SIGNATURE) return p;
+  const prefix = `[${p.signature}] ${p.type}: `;
+  if (!p.title.startsWith(prefix)) return p;
+  return {
+    ...p,
+    signature: CANONICAL_STALL_SIGNATURE,
+    title: `[${CANONICAL_STALL_SIGNATURE}] ${p.type}: ${p.title.slice(prefix.length)}`,
+  };
 }
 
 function validatePayload(data) {
@@ -201,7 +215,7 @@ function validatePayload(data) {
     version,
   };
   if (!verifySignature(report)) return null;
-  return report;
+  return normalizeStallReport(report);
 }
 
 function isMatchingIssue(item, signature, type) {
@@ -280,11 +294,13 @@ function makeBody({ version = '1.20.0', node = 'v24.22.2', platform = 'linux', u
 function makePayload(overrides = {}) {
   const type = overrides.type ?? 'Error';
   const version = overrides.version ?? '1.20.0';
+  const platform = overrides.platform ?? 'linux';
+  const node = overrides.node ?? 'v24.22.2';
   const message = overrides.message ?? defaultMessage(type);
   const stack = overrides.stack === undefined ? defaultStack(type, message) : overrides.stack;
   const route = overrides.route ?? 'POST /tabs';
   const extra = overrides.extra ?? (type === 'stuck:event-loop' ? `## Stall Details\n- **stall duration:** 17s\n- **last route:** ${route}` : '');
-  const body = overrides.body ?? makeBody({ version, message, stack, extra });
+  const body = overrides.body ?? makeBody({ version, node, platform, message, stack, extra });
   const signature = overrides.signature ?? computeSignature(type, { message, stack, route });
   const title = overrides.title ?? `[${signature}] ${type}: ${message.slice(0, 120)}`;
   const labels = overrides.labels ?? defaultLabels(type);
@@ -296,6 +312,52 @@ function makePayload(overrides = {}) {
     }
   }
   return payload;
+}
+
+function legacyStallSignature(route) {
+  return fnv1a(`stuck:event-loop|EventLoopStall|${route.slice(0, 80)}`);
+}
+
+function makeStallPayload({
+  signature = CANONICAL_STALL_SIGNATURE,
+  route = null,
+  version = '1.20.0',
+  platform = 'linux',
+  node = 'v24.19.0',
+  duration = '38s',
+  classification = 'ambiguous',
+  cpuRatio = '0.0207',
+  tabs = '2',
+  contexts = '1',
+  external = '1250',
+  arrayBuffers = '1250',
+  message = defaultMessage('stuck:event-loop'),
+} = {}) {
+  const lines = [
+    '## Resources',
+    '- **node RSS:** 1300 MB',
+    '- **node heap:** 40 / 60 MB',
+    `- **node external:** ${external} MB`,
+    `- **node arrayBuffers:** ${arrayBuffers} MB`,
+    `- **browser contexts:** ${contexts}`,
+    `- **active tabs:** ${tabs}`,
+    '',
+    '## Stall Details',
+    `- **stall duration:** ${duration}`,
+    `- **classification:** ${classification}`,
+    `- **CPU/wall ratio:** ${cpuRatio}`,
+  ];
+  if (route) lines.push(`- **last route:** ${route}`);
+  return makePayload({
+    type: 'stuck:event-loop',
+    version,
+    platform,
+    node,
+    message,
+    signature,
+    title: `[${signature}] stuck:event-loop: ${message}`,
+    extra: lines.join('\n'),
+  });
 }
 
 // ============================================================================
@@ -381,7 +443,47 @@ describe('payload validation', () => {
       title: `[${sig}] stuck:event-loop: ${message}`,
       extra: '## Stall Details\n- **stall duration:** 17s\n- **last route:** GET [unmatched]',
     });
-    expect(validatePayload(payload)).not.toBeNull();
+    const result = validatePayload(payload);
+    expect(result).not.toBeNull();
+    expect(result.signature).toBe(CANONICAL_STALL_SIGNATURE);
+  });
+
+  test('canonical event-loop signature is 8550d22c and accepted without a route line', () => {
+    expect(CANONICAL_STALL_SIGNATURE).toBe('8550d22c');
+    const payload = makeStallPayload();
+    const result = validatePayload(payload);
+    expect(result).not.toBeNull();
+    expect(result.signature).toBe('8550d22c');
+    expect(result.title.startsWith('[8550d22c] stuck:event-loop: ')).toBe(true);
+  });
+
+  test('accepts legacy route-based stall signatures and normalizes them to the canonical bucket', () => {
+    const cases = [
+      ['POST [unmatched]', '0dc3a45c'],
+      ['GET [unmatched]', '655cbff0'],
+      ['DELETE [unmatched]', 'dcac75cf'],
+    ];
+    for (const [route, legacy] of cases) {
+      expect(legacyStallSignature(route)).toBe(legacy);
+      const payload = makeStallPayload({ signature: legacy, route });
+      const result = validatePayload(payload);
+      expect(result).not.toBeNull();
+      expect(result.signature).toBe(CANONICAL_STALL_SIGNATURE);
+      expect(result.title.startsWith(`[${CANONICAL_STALL_SIGNATURE}] stuck:event-loop: `)).toBe(true);
+    }
+  });
+
+  test('accepts any future METHOD [unmatched] hash recomputed from the body last route line', () => {
+    const route = 'PATCH [unmatched]';
+    const legacy = legacyStallSignature(route);
+    const result = validatePayload(makeStallPayload({ signature: legacy, route }));
+    expect(result).not.toBeNull();
+    expect(result.signature).toBe(CANONICAL_STALL_SIGNATURE);
+  });
+
+  test('rejects a legacy route signature paired with a different route line in the body', () => {
+    const payload = makeStallPayload({ signature: '0dc3a45c', route: 'GET [unmatched]' });
+    expect(validatePayload(payload)).toBeNull();
   });
 
   test('rejects unknown type', () => {
@@ -698,6 +800,143 @@ describe('existing issue matching', () => {
 });
 
 // ============================================================================
+// Worker /report stall dedup and +1 comment summary
+// ============================================================================
+
+describe('/report stall dedup and +1 comments', () => {
+  let worker;
+  let ipCounter = 100;
+
+  beforeAll(async () => {
+    worker = await loadWorker();
+  });
+
+  function postReport(payload, env = {}) {
+    ipCounter += 1;
+    return worker.fetch(new Request('https://relay.example.com/report', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': `198.51.100.${ipCounter}`,
+      },
+      body: JSON.stringify(payload),
+    }), {
+      GH_APP_ID: '123',
+      GH_INSTALL_ID: '456',
+      GH_PRIVATE_KEY: 'not-used',
+      ...env,
+    });
+  }
+
+  async function makeTestPrivateKey() {
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify'],
+    );
+    const der = await crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
+    return Buffer.from(new Uint8Array(der)).toString('base64');
+  }
+
+  function makeGithubMock() {
+    const state = {
+      created: [],
+      comments: [],
+      searches: [],
+      searchItems: [],
+      nextIssue: 500,
+    };
+    state.fetch = async (url, opts = {}) => {
+      const href = String(url);
+      if (href.includes('/access_tokens')) {
+        return { ok: true, json: async () => ({ token: 'ghs_test' }) };
+      }
+      if (href.includes('/search/issues')) {
+        state.searches.push(decodeURIComponent(href));
+        return { ok: true, json: async () => ({ items: state.searchItems }) };
+      }
+      if (href.endsWith('/issues') && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        state.created.push(body);
+        const item = { number: state.nextIssue++, title: body.title, body: body.body };
+        state.searchItems = [item];
+        return { ok: true, json: async () => ({ html_url: `https://github.com/jo-inc/camofox-browser/issues/${item.number}` }) };
+      }
+      const commentMatch = /\/issues\/(\d+)\/comments$/.exec(href);
+      if (commentMatch && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        state.comments.push({ issue: Number(commentMatch[1]), body: body.body });
+        return { ok: true };
+      }
+      throw new Error(`unexpected fetch ${href}`);
+    };
+    return state;
+  }
+
+  test('normalizes legacy signature/title to canonical, dedupes burst by version/platform, and posts rich +1 summaries', async () => {
+    const originalFetch = globalThis.fetch;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const state = makeGithubMock();
+    globalThis.fetch = state.fetch;
+    try {
+      const env = { GH_PRIVATE_KEY: await makeTestPrivateKey() };
+      const legacy = makeStallPayload({
+        signature: '0dc3a45c',
+        route: 'POST [unmatched]',
+        version: '1.20.31',
+        platform: 'linux',
+      });
+      const first = await postReport(legacy, env);
+      expect(first.status).toBe(200);
+      expect(await first.json()).toEqual({
+        status: 'created',
+        url: 'https://github.com/jo-inc/camofox-browser/issues/500',
+      });
+      expect(state.created).toHaveLength(1);
+      expect(state.created[0].title.startsWith('[8550d22c] stuck:event-loop: ')).toBe(true);
+      expect(state.searches[0]).toContain('[8550d22c]');
+
+      const burstDuplicate = makeStallPayload({ version: '1.20.31', platform: 'linux' });
+      const second = await postReport(burstDuplicate, env);
+      expect(await second.json()).toEqual({ status: 'deduped' });
+      expect(state.created).toHaveLength(1);
+      expect(state.comments).toHaveLength(0);
+
+      const otherVersion = makeStallPayload({ version: '1.20.32', platform: 'linux', node: 'v24.22.2' });
+      const third = await postReport(otherVersion, env);
+      expect(await third.json()).toEqual({ status: 'commented', issue: 500 });
+      expect(state.comments).toHaveLength(1);
+      const comment = state.comments[0].body;
+      expect(comment).toContain('**+1** --');
+      expect(comment).toContain('Version: 1.20.32');
+      expect(comment).toContain('duration 38s');
+      expect(comment).toContain('classification ambiguous');
+      expect(comment).toContain('CPU ratio 0.0207');
+      expect(comment).toContain('tabs 2');
+      expect(comment).toContain('contexts 1');
+      expect(comment).toContain('external 1250');
+      expect(comment).toContain('arrayBuffers 1250');
+      expect(comment).toContain('platform linux');
+      expect(comment).toContain('node v24.22.2');
+
+      const otherPlatform = makeStallPayload({ version: '1.20.32', platform: 'darwin' });
+      const fourth = await postReport(otherPlatform, env);
+      expect(await fourth.json()).toEqual({ status: 'commented', issue: 500 });
+      expect(state.comments).toHaveLength(2);
+      expect(state.comments[1].body).toContain('platform darwin');
+    } finally {
+      globalThis.fetch = originalFetch;
+      logSpy.mockRestore();
+    }
+  });
+});
+
+// ============================================================================
 // Client<->Worker payload compatibility
 // ============================================================================
 
@@ -751,6 +990,16 @@ describe('client<->worker payload compatibility', () => {
       title: `[${sig}] stuck:event-loop: ${message}`,
       labels: ['stuck', 'auto-report'],
     }))).not.toBeNull();
+  });
+
+  test('canonical route-independent stall signature from client matches worker validation', () => {
+    const message = 'Event loop stalled for 17s (threshold: 5s)';
+    const sig = stackSignature('stuck:event-loop', { name: 'EventLoopStall', message: 'event-loop', stack: '' });
+    expect(sig).toBe('8550d22c');
+    const payload = makeStallPayload({ signature: sig, message, version: '1.20.0' });
+    const result = validatePayload(payload);
+    expect(result).not.toBeNull();
+    expect(result.signature).toBe('8550d22c');
   });
 
   test('leak type from client matches worker validation', () => {

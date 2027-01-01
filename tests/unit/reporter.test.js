@@ -1,9 +1,12 @@
 import { jest } from '@jest/globals';
+import express from 'express';
 import {
   anonymize, stackSignature, createReporter, sendToRelay, createUrlAnonymizer,
   createTabHealthTracker, collectResourceSnapshot, detectBotProtection,
-  classifyProxyError, shouldReportNativeMemLeak,
+  classifyProxyError, shouldReportNativeMemLeak, formatIssueBody,
+  resolveBrowserAlive,
 } from '../../lib/reporter.js';
+import { createRequestTrackingMiddleware } from '../../lib/request-utils.js';
 
 // ============================================================================
 // Anonymization tests
@@ -1220,5 +1223,454 @@ describe('shouldReportNativeMemLeak', () => {
       ...base, sessionCount: 0, browserAlive: false, growthMb: 1400,
     });
     expect(d.fire).toBe(true);
+  });
+});
+
+
+// ============================================================================
+// Route-independent stall signature and diagnostics formatting
+// ============================================================================
+
+describe('formatIssueBody stall diagnostics', () => {
+  const baseResources = {
+    nodeRssMb: 1300, nodeHeapUsedMb: 40, nodeHeapTotalMb: 60,
+    nodeExternalMb: 1250, nodeArrayBuffersMb: 1250,
+    memoryUsage: { rssMb: 1300, heapTotalMb: 60, heapUsedMb: 40, externalMb: 1250, arrayBuffersMb: 1250 },
+    browserContexts: 1, activeTabs: 2, activeHandles: 3, activeRequests: 4,
+    activeHandlesByType: { Timeout: 2, Socket: 1 },
+    activeRequestsByType: { TCPWrap: 4 },
+    loadavg: [1.5, 1.2, 0.9],
+    resourceUsage: {
+      maxRssMb: 1300, majorPageFault: 1, minorPageFault: 20,
+      voluntaryContextSwitches: 30, involuntaryContextSwitches: 40, fsRead: 5, fsWrite: 6,
+    },
+    cgroupCpuStat: { nrPeriods: 100, nrThrottled: 3, throttledUsec: 500000 },
+    pressure: {
+      cpu: { some: { avg10: 1, avg60: 2, avg300: 3, total: 100 } },
+      io: {
+        some: { avg10: 4, avg60: 5, avg300: 6, total: 200 },
+        full: { avg10: 7, avg60: 8, avg300: 9, total: 300 },
+      },
+    },
+    browserRssSupported: false,
+  };
+  const stall = {
+    driftMs: 38000, thresholdMs: 5000, classification: 'ambiguous', confidence: 'normal',
+    cpuElapsedS: 0.786, cpuUserS: 0.7, cpuSystemS: 0.086, cpuRatio: 0.0207,
+    sigcontInWindow: false, hrtimeWallDriftS: 0.06,
+    eventLoopDelay: { p50Ms: 20, p99Ms: 20, maxMs: 38453, count: 1500, ageMs: 30000 },
+    lastRoute: 'GET /tabs/:tabId/snapshot (status 200, 42ms, age 3.0s)',
+    activeRequestsDetail: [{ method: 'POST', path: '/tabs/:tabId/navigate', ageMs: 5000 }],
+    recentRoutes: [{ method: 'GET', path: '/tabs/:tabId/snapshot', status: 200, durationMs: 42, ageMs: 3000 }],
+    activeHandles: 3, activeRequests: 4, heapDeltaMb: -2,
+    lastPhase: { name: 'profile_cleanup', durationMs: 1234, ageMs: 5000 },
+    recentPhases: [{ name: 'profile_cleanup', durationMs: 1234, ageMs: 5000 }],
+    activePhases: [{ name: 'snapshot', elapsedMs: 12000 }],
+    nativeMemGrowthMb: 110, nativeMemBaselineMb: 100,
+  };
+  const body = formatIssueBody('stuck:event-loop', {
+    version: '1.20.0', nodeVersion: 'v24.19.0', platform: 'linux', uptimeMinutes: 10,
+    message: 'Event loop stalled for 38s (threshold: 5s)',
+    resources: baseResources,
+    stall,
+  });
+
+  test('prints external/arrayBuffers in Resources and full stall diagnostics', () => {
+    expect(body).toContain('- **node external:** 1250 MB');
+    expect(body).toContain('- **node arrayBuffers:** 1250 MB');
+    expect(body).toContain('- **memory usage:** rss=1300 MB heapTotal=60 MB heapUsed=40 MB external=1250 MB arrayBuffers=1250 MB');
+    expect(body).toContain('- **CPU time during stall:** 0.786s (user 0.7s, system 0.086s)');
+    expect(body).toContain('- **resource usage:** maxRSS=1300 MB, major faults=1, minor faults=20, voluntary ctx switches=30, involuntary ctx switches=40, fsRead=5, fsWrite=6');
+    expect(body).toContain('- **cgroup cpu.stat:** nr_periods=100 nr_throttled=3 throttled_usec=500000');
+    expect(body).toContain('- **PSI cpu:** some avg10=1 avg60=2 avg300=3 total=100');
+    expect(body).toContain('- **PSI io:** some avg10=4 avg60=5 avg300=6 total=200; full avg10=7 avg60=8 avg300=9 total=300');
+    expect(body).toContain('- **load average:** 1.5 / 1.2 / 0.9');
+    expect(body).toContain('- **active handles by type:** Timeout=2, Socket=1');
+    expect(body).toContain('- **active requests by type:** TCPWrap=4');
+    expect(body).toContain('- **event loop delay:** p50=20ms p99=20ms max=38453ms count=1500 age=30.0s');
+    expect(body).toContain('- **last completed route:** GET /tabs/:tabId/snapshot (status 200, 42ms, age 3.0s)');
+    expect(body).toContain('- **active HTTP requests:** POST /tabs/:tabId/navigate (age 5.0s)');
+    expect(body).toContain('- **recent requests:** GET /tabs/:tabId/snapshot (status 200, 42ms, age 3.0s)');
+    expect(body).toContain('- **last phase:** profile_cleanup (1234ms, age 5.0s)');
+    expect(body).toContain('- **active phases:** snapshot (elapsed 12.0s)');
+    expect(body).toContain('- **recent phases:** profile_cleanup 1234ms (age 5.0s)');
+    expect(body).toContain('- **native memory growth:** 110 MB');
+    expect(body).toContain('- **native memory baseline:** 100 MB');
+    expect(body).not.toContain('- **last route:**');
+  });
+
+  test('distinguishes platform-unsupported browser RSS from a dead browser', () => {
+    const nativeMemory = {
+      baselineMb: 100, currentMb: 900, highWaterMb: 900, growthMb: 800,
+      rssMb: 950, heapUsedMb: 50, externalMb: 10, lastSeenBrowserRssMb: null,
+    };
+    const mac = formatIssueBody('leak:native-memory', {
+      version: '1.20.0', platform: 'darwin', message: 'Native memory grew',
+      resources: { browserRssSupported: false }, nativeMemory,
+    });
+    expect(mac).toContain('not captured on this platform');
+    expect(mac).not.toContain('browser already dead');
+
+    const linux = formatIssueBody('leak:native-memory', {
+      version: '1.20.0', platform: 'linux', message: 'Native memory grew',
+      resources: { browserRssSupported: true }, nativeMemory,
+    });
+    expect(linux).toContain('browser already dead');
+  });
+});
+
+describe('resolveBrowserAlive', () => {
+  test('uses the caller-supplied browserAlive flag when present', () => {
+    expect(resolveBrowserAlive({ browserAlive: true, browserRssMb: null }, 'linux')).toBe(true);
+    expect(resolveBrowserAlive({ browserAlive: false, browserRssMb: 120 }, 'linux')).toBe(false);
+  });
+
+  test('uses browser RSS on linux', () => {
+    expect(resolveBrowserAlive({ browserRssMb: null }, 'linux')).toBe(false);
+    expect(resolveBrowserAlive({ browserRssMb: 120 }, 'linux')).toBe(true);
+  });
+
+  test('falls back to sessions/tabs on platforms where browser RSS is not captured', () => {
+    expect(resolveBrowserAlive({ browserRssMb: null, browserContexts: 1 }, 'darwin')).toBe(true);
+    expect(resolveBrowserAlive({ browserRssMb: null, activeTabs: 1 }, 'win32')).toBe(true);
+    expect(resolveBrowserAlive({ browserRssMb: null, browserContexts: 0, activeTabs: 0 }, 'darwin')).toBe(false);
+  });
+});
+
+// ============================================================================
+// Request tracking
+// ============================================================================
+
+describe('request tracking', () => {
+  test('tracks active requests and completed matched routes with ages', () => {
+    const reporter = createReporter({ crashReportEnabled: true });
+    reporter.trackRequestStart('r1', { method: 'POST', path: '/tabs/abc/navigate', startedAt: 1000 });
+    reporter.trackRequestStart('r2', { method: 'GET', path: '/health', startedAt: 1500 });
+    reporter.trackRequestFinish('r1', {
+      method: 'POST', path: '/tabs/:tabId/navigate', rawPath: '/tabs/abc/navigate',
+      status: 200, durationMs: 25, completedAt: 2000,
+    });
+    reporter.trackRequestFinish('r2', {
+      method: 'GET', path: '/health', rawPath: '/health',
+      status: 200, durationMs: 1, completedAt: 2100,
+    });
+    reporter.trackRequestStart('r3', { method: 'GET', path: '/tabs/:tabId/snapshot', startedAt: 3000 });
+    const ctx = reporter._getRequestContext(5000);
+    expect(ctx.active).toEqual([{ method: 'GET', path: '/tabs/:tabId/snapshot', ageMs: 2000 }]);
+    expect(ctx.recent).toEqual([{ method: 'POST', path: '/tabs/:tabId/navigate', status: 200, durationMs: 25, ageMs: 3000 }]);
+    expect(ctx.lastCompleted).toEqual(ctx.recent[0]);
+    reporter.stop();
+  });
+
+  test('excludes /health from trackRoute and keeps a ring buffer of recent requests', () => {
+    const reporter = createReporter({ crashReportEnabled: true });
+    reporter.trackRoute('GET /health');
+    expect(reporter._getRequestContext(1000).recent).toHaveLength(0);
+    for (let i = 0; i < 12; i++) {
+      reporter.trackRequestFinish(`r${i}`, {
+        method: 'GET', path: `/tabs/:tabId/op${i}`, rawPath: `/tabs/${i}/op${i}`,
+        status: 200, durationMs: i, completedAt: i * 1000,
+      });
+    }
+    const ctx = reporter._getRequestContext(20000);
+    expect(ctx.recent).toHaveLength(10);
+    expect(ctx.recent[0].path).toBe('/tabs/:tabId/op11');
+    expect(ctx.recent[9].path).toBe('/tabs/:tabId/op2');
+    reporter.stop();
+  });
+});
+
+describe('Express request tracking middleware', () => {
+  test('records the matched route after routing and excludes /health', async () => {
+    const reporter = createReporter({ crashReportEnabled: true });
+    const app = express();
+    app.use(createRequestTrackingMiddleware(reporter));
+    let release;
+    let markStarted;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { markStarted = resolve; });
+    app.get('/tabs/:tabId/snapshot', (req, res) => res.json({ ok: true }));
+    app.get('/tabs/:tabId/slow', async (req, res) => {
+      markStarted();
+      await gate;
+      res.json({ ok: true });
+    });
+    app.get('/health', (req, res) => res.json({ ok: true }));
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const res = await fetch(`${base}/tabs/abc/snapshot`);
+      expect(res.status).toBe(200);
+      await res.json();
+      const pending = fetch(`${base}/tabs/abc/slow`);
+      await started;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const active = reporter._getRequestContext().active;
+      expect(active).toHaveLength(1);
+      expect(active[0].method).toBe('GET');
+      expect(active[0].path).toBe('/tabs/abc/slow');
+      expect(active[0].ageMs).toBeGreaterThanOrEqual(0);
+      release();
+      await pending;
+      const health = await fetch(`${base}/health`);
+      expect(health.status).toBe(200);
+      await health.json();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const ctx = reporter._getRequestContext();
+      expect(ctx.active).toHaveLength(0);
+      expect(ctx.recent.map((r) => r.path)).toEqual(['/tabs/:tabId/slow', '/tabs/:tabId/snapshot']);
+      expect(ctx.recent[0]).toMatchObject({ method: 'GET', path: '/tabs/:tabId/slow', status: 200 });
+      expect(ctx.recent[1]).toMatchObject({ method: 'GET', path: '/tabs/:tabId/snapshot', status: 200 });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      await reporter.stop();
+    }
+  });
+});
+
+// ============================================================================
+// Event-loop stall watchdog telemetry
+// ============================================================================
+
+describe('event-loop stall watchdog telemetry', () => {
+  const MB = 1048576;
+  const originalFetch = globalThis.fetch;
+  const originalUptime = process.uptime;
+  const originalMemoryUsage = process.memoryUsage;
+  const originalCpuUsage = process.cpuUsage;
+  const originalHrtimeBigint = process.hrtime.bigint;
+  const originalDateNow = Date.now;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const originalStdoutWrite = process.stdout.write;
+
+  let fetchCalls;
+  let capturedTick;
+  let now;
+  let hrtimeMs;
+  let cpuUserUs;
+  let cpuSystemUs;
+  let rss;
+  let heapUsed;
+  let heapTotal;
+  let external;
+  let arrayBuffers;
+  let uptimeSeconds;
+  let stdout;
+  let started;
+
+  beforeEach(() => {
+    fetchCalls = [];
+    stdout = [];
+    started = [];
+    capturedTick = null;
+    now = 1_000_000;
+    hrtimeMs = 0;
+    cpuUserUs = 0;
+    cpuSystemUs = 0;
+    uptimeSeconds = 60;
+    rss = 200 * MB;
+    heapUsed = 50 * MB;
+    heapTotal = 60 * MB;
+    external = 10 * MB;
+    arrayBuffers = 5 * MB;
+
+    globalThis.fetch = async (url, opts) => {
+      fetchCalls.push({ url, body: JSON.parse(opts?.body || '{}') });
+      return { ok: true, status: 200 };
+    };
+    process.uptime = () => uptimeSeconds;
+    process.memoryUsage = () => ({ rss, heapTotal, heapUsed, external, arrayBuffers });
+    process.memoryUsage.rss = () => rss;
+    process.cpuUsage = (prev) => {
+      const cur = { user: cpuUserUs, system: cpuSystemUs };
+      if (!prev) return cur;
+      return { user: cur.user - prev.user, system: cur.system - prev.system };
+    };
+    process.hrtime.bigint = () => BigInt(Math.round(hrtimeMs * 1e6));
+    Date.now = () => now;
+    globalThis.setInterval = (fn) => { capturedTick = fn; return { unref() {} }; };
+    globalThis.clearInterval = () => {};
+    process.stdout.write = (chunk) => { stdout.push(String(chunk)); return true; };
+  });
+
+  afterEach(async () => {
+    for (const reporter of started.splice(0)) await reporter.stop();
+    globalThis.fetch = originalFetch;
+    process.uptime = originalUptime;
+    process.memoryUsage = originalMemoryUsage;
+    process.cpuUsage = originalCpuUsage;
+    process.hrtime.bigint = originalHrtimeBigint;
+    Date.now = originalDateNow;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+    process.stdout.write = originalStdoutWrite;
+  });
+
+  function createWatchdogReporter(getContext, config = {}) {
+    const reporter = createReporter({ crashReportEnabled: true, version: '1.20.0', crashReportRateLimit: 50, ...config });
+    reporter.startWatchdog(5000, getContext || (() => ({ resourceOpts: { sessionCount: 1, tabCount: 2, browserAlive: true } })));
+    started.push(reporter);
+    return reporter;
+  }
+
+  function tick({ wallMs = 1000, hrtimeDeltaMs = wallMs, cpuUserMs = 0, cpuSystemMs = 0, rssMb, heapUsedMb } = {}) {
+    now += wallMs;
+    hrtimeMs += hrtimeDeltaMs;
+    cpuUserUs += Math.round(cpuUserMs * 1000);
+    cpuSystemUs += Math.round(cpuSystemMs * 1000);
+    if (rssMb != null) rss = rssMb * MB;
+    if (heapUsedMb != null) heapUsed = heapUsedMb * MB;
+    if (!capturedTick) throw new Error('watchdog tick was not captured');
+    capturedTick();
+  }
+
+  test('stall reports use the canonical route-independent signature', async () => {
+    const reporter = createWatchdogReporter();
+    reporter.trackRoute('POST /tabs/:tabId/navigate');
+    reporter.trackRequestStart('req-1', { method: 'POST', path: '/tabs/:tabId/navigate', startedAt: now });
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500, cpuSystemMs: 100 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(1);
+    const report = fetchCalls[0].body;
+    expect(report.type).toBe('stuck:event-loop');
+    expect(report.signature).toBe('8550d22c');
+    expect(report.title.startsWith('[8550d22c] stuck:event-loop: ')).toBe(true);
+    expect(report.body).not.toContain('- **last route:**');
+    expect(report.body).toContain('- **active HTTP requests:** POST /tabs/:tabId/navigate (age ');
+    expect(report.body).toContain('- **last completed route:** POST /tabs/:tabId/navigate (age ');
+  });
+
+  test('stall report includes resources, CPU split, resourceUsage, cgroup/PSI, handles, ELD, routes, phases, and native mem', async () => {
+    uptimeSeconds = 200;
+    rss = 150 * MB;
+    heapUsed = 50 * MB;
+    const reporter = createWatchdogReporter();
+    tick({ wallMs: 1000, hrtimeDeltaMs: 1000 });
+    reporter.trackRequestFinish('req-done', {
+      method: 'GET', path: '/tabs/:tabId/snapshot', rawPath: '/tabs/abc/snapshot',
+      status: 200, durationMs: 42, completedAt: now - 3000,
+    });
+    reporter.trackRequestStart('req-active', {
+      method: 'POST', path: '/tabs/:tabId/navigate', startedAt: now - 5000,
+    });
+    const cleanupPhase = reporter.enterPhase('profile_cleanup', { sync: true });
+    now += 250;
+    hrtimeMs += 250;
+    reporter.leavePhase(cleanupPhase);
+    reporter.enterPhase('snapshot');
+    rss = 260 * MB;
+    heapUsed = 50 * MB;
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 700, cpuSystemMs: 86 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(1);
+    const body = fetchCalls[0].body.body;
+    expect(body).toContain('## Resources');
+    expect(body).toContain('- **node external:** 10 MB');
+    expect(body).toContain('- **node arrayBuffers:** 5 MB');
+    expect(body).toContain('- **memory usage:** rss=260 MB heapTotal=60 MB heapUsed=50 MB external=10 MB arrayBuffers=5 MB');
+    expect(body).toContain('- **CPU time during stall:** 0.786s (user 0.7s, system 0.086s)');
+    expect(body).toContain('- **resource usage:** maxRSS=');
+    expect(body).toMatch(/- \*\*cgroup cpu\.stat:\*\* (unavailable|nr_periods=)/);
+    expect(body).toMatch(/- \*\*PSI/);
+    expect(body).toContain('- **load average:**');
+    expect(body).toContain('- **active handles by type:**');
+    expect(body).toContain('- **active requests by type:**');
+    expect(body).toContain('- **event loop delay:** p50=');
+    expect(body).toMatch(/count=\d+ age=/);
+    expect(body).toContain('- **last completed route:** GET /tabs/:tabId/snapshot (status 200, 42ms, age ');
+    expect(body).toContain('- **active HTTP requests:** POST /tabs/:tabId/navigate (age ');
+    expect(body).toContain('- **recent requests:**');
+    expect(body).toContain('- **last phase:** profile_cleanup (250ms, age ');
+    expect(body).toContain('- **active phases:** snapshot (elapsed ');
+    expect(body).toContain('- **native memory growth:** 110 MB');
+    expect(body).toContain('- **native memory baseline:** 100 MB');
+    expect(body).toContain('- **classification:** ambiguous');
+    expect(body).toContain('- **confidence:** normal');
+  });
+
+  test('logs sync phases longer than 1s', () => {
+    const reporter = createWatchdogReporter();
+    const phase = reporter.enterPhase('profile_cleanup', { sync: true });
+    now += 1500;
+    reporter.leavePhase(phase);
+    expect(stdout.join('')).toContain('sync phase exceeded 1s');
+    expect(stdout.join('')).toContain('profile_cleanup');
+  });
+
+  test('reports >60s and >120s non-sleep stalls with low confidence instead of dropping them', async () => {
+    const reporter = createWatchdogReporter();
+    tick({ wallMs: 71000, hrtimeDeltaMs: 71000, cpuUserMs: 10000, cpuSystemMs: 500 });
+    tick({ wallMs: 131000, hrtimeDeltaMs: 131000, cpuUserMs: 30000, cpuSystemMs: 500 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(2);
+    const bodies = fetchCalls.map((c) => c.body.body);
+    expect(bodies[0]).toContain('- **stall duration:** 70s');
+    expect(bodies[0]).toContain('- **confidence:** low');
+    expect(bodies[0]).toContain('- **classification:** real_stall');
+    expect(bodies[1]).toContain('- **stall duration:** 130s');
+    expect(bodies[1]).toContain('- **confidence:** low');
+    const stats = reporter._getWatchdogStats();
+    expect(stats.longStalls).toBeGreaterThanOrEqual(2);
+    expect(stats.veryLongStalls).toBeGreaterThanOrEqual(1);
+    expect(stdout.join('')).toContain('long event-loop stall observed');
+    expect(stdout.join('')).toContain('very long event-loop stall observed');
+  });
+
+  test('low-CPU active-tab stalls are reported as blocked_io_or_host_pause unless sleep is detected', async () => {
+    const reporter = createWatchdogReporter();
+    tick({ wallMs: 31000, hrtimeDeltaMs: 31000, cpuUserMs: 80, cpuSystemMs: 20 });
+    process.emit('SIGCONT');
+    tick({ wallMs: 31000, hrtimeDeltaMs: 1000, cpuUserMs: 10 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(1);
+    const report = fetchCalls[0].body;
+    expect(report.body).toContain('- **classification:** blocked_io_or_host_pause');
+    expect(report.body).toContain('- **stall duration:** 30s');
+    const stats = reporter._getWatchdogStats();
+    expect(stats.suppressedSleep).toBe(1);
+    expect(stdout.join('')).toContain('stall suppressed as sleep');
+  });
+
+  test('logs rate-limited stall drops and resets the ELD window only when a report is sent', async () => {
+    const reporter = createWatchdogReporter();
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500 });
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500 });
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500 });
+    expect(fetchCalls).toHaveLength(2);
+    expect(reporter._getWatchdogStats().rateLimitedReports).toBe(1);
+    expect(stdout.join('')).toContain('report dropped by rate limit');
+    reporter._rateLimiter.stuck.timestamps = [];
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(3);
+    const lastBody = fetchCalls[2].body.body;
+    const match = /- \*\*event loop delay:\*\* .* age=([^\n]+)/.exec(lastBody);
+    expect(match).not.toBeNull();
+    expect(match[1]).toContain('22.0s');
+  });
+
+  test('idle stalls are logged and counted instead of dropped silently', async () => {
+    const reporter = createWatchdogReporter(() => ({
+      resourceOpts: { sessionCount: 0, tabCount: 0, browserAlive: false },
+    }));
+    tick({ wallMs: 11000, hrtimeDeltaMs: 11000, cpuUserMs: 500 });
+    await reporter.stop();
+    expect(fetchCalls).toHaveLength(0);
+    expect(reporter._getWatchdogStats().suppressedIdle).toBe(1);
+    expect(stdout.join('')).toContain('idle stall not reported');
+  });
+
+  test('post-wake ticks are logged and counted after sleep suppression', async () => {
+    const reporter = createWatchdogReporter();
+    tick({ wallMs: 31000, hrtimeDeltaMs: 1000, cpuUserMs: 10 });
+    tick({ wallMs: 1000, hrtimeDeltaMs: 1000 });
+    await reporter.stop();
+    const stats = reporter._getWatchdogStats();
+    expect(stats.suppressedSleep).toBe(1);
+    expect(stats.suppressedPostWake).toBe(1);
+    expect(stdout.join('')).toContain('watchdog tick suppressed after sleep');
   });
 });
