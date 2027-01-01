@@ -258,7 +258,13 @@
     "zod": "4.6.7",
     "cross-spawn": "7.1.2",
     "glob": "14.0.9",
-    "minimatch": "11.0.27",
+    "minimatch": "11.0.33",
+    "swagger-jsdoc": {
+      "glob": "15.0.21"
+    },
+    "@apidevtools/json-schema-ref-parser": {
+      "js-yaml": "4.3.3"
+    },
     "@hono/node-server": "2.1.6"
   },
   "bin": {
