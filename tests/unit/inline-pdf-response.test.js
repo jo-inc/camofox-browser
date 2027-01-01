@@ -79,6 +79,18 @@ describe('readInlinePdfResponse', () => {
     await expect(readInlinePdfResponse(tabState, 'https://x/a.pdf')).resolves.toEqual({ exceedsLimit: true });
   });
 
+  test('returns the size limit when the body is oversized without content-length', async () => {
+    const { tabState, emit } = fakeTabState();
+    attachNavigationResponseTracker(tabState);
+    const pdf = fakeResponse({
+      url: 'https://x/a.pdf',
+      contentType: 'application/pdf',
+      body: Buffer.alloc(50 * 1024 * 1024 + 1),
+    });
+    emit('response', pdf);
+    await expect(readInlinePdfResponse(tabState, 'https://x/a.pdf')).resolves.toEqual({ exceedsLimit: true });
+  });
+
   test('returns null for html, url mismatch, empty body, body() failure, or no response', async () => {
     const { tabState, emit } = fakeTabState();
     attachNavigationResponseTracker(tabState);
