@@ -115,6 +115,9 @@ jobs:
             'lib/config.js', 'lib/launcher.js', 'lib/openapi.js', 'lib/mcp-tool-contracts.mjs',
             'mcp/server.mjs', 'mcp/package.json',
             'mcp/lib/config.mjs', 'mcp/lib/cookies.mjs', 'mcp/lib/plugin-tools.mjs', 'mcp/lib/tool-contracts.mjs',
+            'plugins/evaluate-jobs/index.js', 'plugins/evaluate-jobs/jobs.js', 'plugins/evaluate-jobs/plugin.json',
+            'plugins/network-capture/capture.js', 'plugins/network-capture/index.js',
+            'plugins/network-capture/params.js', 'plugins/network-capture/plugin.json',
             'plugins/persistence/index.js', 'plugins/vnc/index.js', 'plugins/vnc/plugin.json',
             'plugins/youtube/index.js', 'plugins/youtube/youtube.js',
           ]);
