@@ -1616,7 +1616,7 @@ describe('event-loop stall watchdog telemetry', () => {
     expect(stats.longStalls).toBeGreaterThanOrEqual(2);
     expect(stats.veryLongStalls).toBeGreaterThanOrEqual(1);
     expect(stdout.join('')).toContain('long event-loop stall observed');
-    expect(stdout.join('')).toContain('stall beyond max reportable drift');
+    expect(stdout.join('')).toContain('very long event-loop stall observed');
   });
 
   test('low-CPU active-tab stalls are reported as blocked_io_or_host_pause unless sleep is detected', async () => {

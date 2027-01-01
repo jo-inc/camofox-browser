@@ -450,7 +450,7 @@ function buildPlusOneComment(p: CrashReport): string {
     const external = bodyField(p.body, "node external") ?? "unknown";
     const arrayBuffers = bodyField(p.body, "node arrayBuffers") ?? "unknown";
     lines.push(
-      `Stall: duration ${duration} | classification ${classification} | CPU ratio ${cpuRatio} | tabs ${tabs} | contexts ${contexts} | external ${external} MB | arrayBuffers ${arrayBuffers} MB | platform ${platform} | node ${node}`,
+      `Stall: duration ${duration} | classification ${classification} | CPU ratio ${cpuRatio} | tabs ${tabs} | contexts ${contexts} | external ${external} | arrayBuffers ${arrayBuffers} | platform ${platform} | node ${node}`,
     );
   } else {
     lines.push(`Platform: ${platform} | Node: ${node}`);
