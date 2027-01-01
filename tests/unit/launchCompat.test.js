@@ -121,4 +121,32 @@ describe('launch compatibility source contract', () => {
     expect(navigateRoute).toContain('timeout: NAVIGATE_TIMEOUT_MS');
     expect(navigateRoute).toContain("})(), navigationRequestTimeoutMs(), 'navigate'))");
   });
+
+  test('passes an explicit executable_path and runs missing-browser installs off the event loop', () => {
+    const launchBrowser = sourceBetween(
+      'async function launchBrowserInstance()',
+      'async function ensureBrowser()'
+    );
+    const ensureBrowser = sourceBetween(
+      'async function ensureBrowser()',
+      '// Helper to normalize userId to string'
+    );
+    const healthRoute = sourceBetween(
+      "app.get('/health'",
+      '/**\n * @openapi\n * /metrics:'
+    );
+
+    expect(launchBrowser).toContain('resolveBundledCamoufoxExecutable()');
+    expect(launchBrowser).toContain('const managedCamoufox = externalCamoufox ? null : resolveBundledCamoufoxExecutable()');
+    expect(launchBrowser).toContain('externalCamoufox?.executablePath || managedCamoufox?.executablePath');
+    expect(launchBrowser).toContain('executable_path: camoufoxExecutablePath');
+    expect(launchBrowser).not.toContain('executable_path: externalCamoufox?.executablePath');
+    expect(ensureBrowser).toContain("if (!CONFIG.camoufoxExecutablePath && !resolveBundledCamoufoxExecutable())");
+    expect(ensureBrowser).toContain('ensureBundledCamoufoxExecutable({ log })');
+    expect(ensureBrowser).toContain("launchState = 'installing'");
+    expect(ensureBrowser).toContain('setLaunchFailure(err)');
+    expect(healthRoute).toContain("launchState === 'install_error'");
+    expect(healthRoute).toContain('launchState: \'install_error\'');
+    expect(healthRoute).toContain('remediation:');
+  });
 });
